@@ -234,7 +234,9 @@ class Server:
 
         Returns the last JSON report of each worker by its ``pid`` field.
         Workers in ``exclude`` are asked like the others and left out of the
-        result, which is how a test waits for replacements.  The requests
+        result, which is how a test waits for replacements: a request that
+        fails meanwhile, or is answered without a worker's ``pid``, is not the
+        end of the wait, and the last of them are named if it ends.  The requests
         overlap and each holds its worker for a moment (the ``hold``
         parameter of the probe applications), so that the others get some.
 
@@ -258,6 +260,12 @@ class Server:
                 failures.append(f"HTTP {reply.status}: {reply.text[:300]}")
                 return
             report = reply.json()
+            if "pid" not in report:
+                # No worker made this report: the front end of a task queue
+                # says so when it gave up waiting for a result, as Dramatiq's
+                # does while a reload leaves no worker to take the message.
+                failures.append(f"not a worker's report: {reply.text[:300]}")
+                return
             if report["pid"] not in exclude:
                 seen[report["pid"]] = report
 

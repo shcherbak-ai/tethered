@@ -331,6 +331,6 @@ On top of that, the first build for a Python version downloads its two base imag
 - Linux containers only (glibc, the architecture of the Docker host). Nothing here says anything about Windows or macOS servers, musl, or free-threaded builds.
 - The world is on the loopback interface. Traffic never leaves the kernel, so nothing here depends on, or tests, real routing, TLS or DNS over the network.
 - A server is followed through its session: `pids()` and the stop check see the process that was started, its workers and their children. A server that daemonizes (starts a session of its own) leaves that view; run servers in the foreground.
-- `each_worker` returns the last report of each worker; the reports of the other requests it made are not kept. The world's counters cover all of them.
+- `each_worker` returns the last report of each worker; the reports of the other requests it made are not kept. The world's counters cover all of them. A request that fails while it waits does not end the wait, and neither does an answer without a worker's `pid`: the front end of a task queue gives one when it stopped waiting for a result, as Dramatiq's does while a reload leaves no worker to take the message (the reload test failed on it in 6 of 8 runs on its own, and rarely within the suite).
 - The pytest process reads tethered's state through `/whoami`, which looks at `tethered._core._config`: a private attribute, and the one place where the suites depend on tethered's internals.
 - The CI workflow can only be exercised on GitHub.
