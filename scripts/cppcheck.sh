@@ -8,8 +8,8 @@ set -e
 # (`git ls-remote --tags https://github.com/danmar/cppcheck`): the image is
 # named after the version, so the next run builds the new one, and the build
 # fails if the commit turns out to be another version.
-CPPCHECK_VERSION="2.22.0"
-CPPCHECK_COMMIT="a436ca35ed1887bee789765122b65ed2d7a7e045"
+CPPCHECK_VERSION="2.23.0"
+CPPCHECK_COMMIT="a49ebecab666e1a8db3341277cb72edaff372d60"
 
 IMAGE="tethered-cppcheck:${CPPCHECK_VERSION}"
 

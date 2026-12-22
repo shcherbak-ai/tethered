@@ -53,20 +53,12 @@ ROOT = Path(__file__).resolve().parents[1]
 # `[tool.uv] exclude-newer` of pyproject.toml and `min-release-age` of .npmrc
 COOLDOWN_DAYS = 7
 
-_VIRTUALENV_21_14_13 = (
-    "virtualenv 21.14.12, of pre-commit: a regression of 21.14.9 in the bash activator's "
-    "prompt, fixed in 21.14.13, uploaded on 2026-10-22, which the cooldown admits from "
-    "2026-10-29; every hook is a `language: system` one, for which pre-commit creates no "
-    "virtualenv"
-)
-
 # The advisories that the check accepts, by their IDs at osv.dev: the reason, and the
 # time (UTC) from which the acceptance runs out, or None.  A vulnerability that no
 # version the ranges admit fixes, or whose fix is younger than the cooldown: then the
 # time the cooldown admits the fix, from which the check fails until it is upgraded.
 # A report of a malicious package (MAL-) is never accepted.
 ACCEPTED_ADVISORIES: dict[str, tuple[str, str | None]] = {
-    "GHSA-cx6f-vjhg-g3cc": (_VIRTUALENV_21_14_13, "2026-10-29T20:20:00Z"),
     "GHSA-238p-pmpm-9mq7": (
         "katex 0.16, which markdownlint's math parser allows (^0.16): fixed in 0.18 only; "
         "markdownlint parses math and renders none",
@@ -80,7 +72,7 @@ PINNED = (".github/docs-constraints.txt",)
 # The workflows, whose `UV_VERSION` is the uv that CI installs: all advisories counted
 WORKFLOWS = ".github/workflows"
 
-# The version of `UV_VERSION: "0.13.5"` in a workflow's `env`
+# The version of `UV_VERSION: "0.13.15"` in a workflow's `env`
 _UV_VERSION = re.compile(r"""^\s*UV_VERSION:\s*["']?([^\s"'#]+)""", re.MULTILINE)
 
 # The pins of the images, below these directories: reports of malicious packages only

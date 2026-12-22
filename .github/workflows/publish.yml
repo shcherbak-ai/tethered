@@ -25,8 +25,8 @@ permissions:
 # only, and checks a newer one against a list it fetches from uv's publisher
 # at run time, which is not enough for the job that builds the sdist.
 env:
-  UV_VERSION: "0.13.5"
-  UV_SHA256: "f68d291c75783122dad58ab77def0e13f3233f358731db5d6d7e8715603b928f"
+  UV_VERSION: "0.13.15"
+  UV_SHA256: "0bfe1e1319fcf977189b2cae1e39de6525f9412714a580b5c6d209d03e7dceab"
 
 jobs:
   publish-gate:
@@ -89,7 +89,7 @@ jobs:
           ref: ${{ github.event.workflow_run.head_sha }}
 
       - name: Build wheels
-        uses: pypa/cibuildwheel@8c2dcd2e96041a619f5ff03c9638d7941e2553a4  # v4.3.3
+        uses: pypa/cibuildwheel@c00fd09edf27d24e38c7ca523f71e198115bee93  # v4.4.0
         env:
           CIBW_BUILD: cp311-* cp312-* cp313-* cp314-* cp315-*
           CIBW_SKIP: "*-musllinux_i686"
@@ -99,7 +99,7 @@ jobs:
           # does not go into the published wheels.  cibuildwheel builds with
           # pip, which does not read pyproject.toml's [tool.uv]; pip 26.1+
           # takes a span, and cibuildwheel and its manylinux and musllinux
-          # images carry 26.2.2.
+          # images carry 26.3.
           CIBW_ENVIRONMENT: PIP_UPLOADED_PRIOR_TO=P7D
           # Verifies the C extension imports, tethered.pth landed in
           # site-packages, and the auto-activation chain enforces
@@ -125,7 +125,7 @@ jobs:
           ref: ${{ github.event.workflow_run.head_sha }}
 
       - name: Install uv
-        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884  # v10.3.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
           checksum: ${{ env.UV_SHA256 }}
