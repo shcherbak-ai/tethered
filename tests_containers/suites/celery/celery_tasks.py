@@ -25,6 +25,7 @@ The front end imports this module too, as any producer of tasks does.
 from __future__ import annotations
 
 import os
+import time
 from typing import Any
 
 import probe_common
@@ -97,3 +98,12 @@ def probe_retry_any(op: str, params: dict[str, str]) -> dict[str, Any]:
 def probe_retry_oserror(op: str, params: dict[str, str]) -> dict[str, Any]:
     """The same, retried twice after a network error, as retry settings for I/O usually say."""
     return taskprobe.perform(op, params)
+
+
+@app.task(name="probe_with_a_slow_callback", soft_time_limit=1)
+def probe_with_a_slow_callback(op: str, params: dict[str, str]) -> dict[str, Any]:
+    """The same in a scope that allows nothing, whose callback outlasts the soft time limit."""
+    import tethered  # (Not at the top: the producer imports this module, and does without.)
+
+    with tethered.scope(allow=[], on_blocked=lambda host, port: time.sleep(20)):
+        return taskprobe.perform(op, params)

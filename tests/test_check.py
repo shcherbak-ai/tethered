@@ -12,6 +12,7 @@ container suite, and its links with the headings of the documentation.
 
 from __future__ import annotations
 
+import errno
 import importlib.metadata
 import importlib.util
 import io
@@ -582,6 +583,27 @@ class TestTheLinksLeadToHeadings:
 # ── The command line ──────────────────────────────────────────────────
 
 
+class _GoneReader:
+    """A standard output whose every flush fails, as a pipe's does once its reader has gone."""
+
+    encoding = "utf-8"
+
+    def __init__(self, error: OSError, file: io.TextIOBase | None = None) -> None:
+        self._error = error
+        self._file = file
+
+    def write(self, text: str) -> int:
+        return len(text)
+
+    def flush(self) -> None:
+        raise self._error
+
+    def fileno(self) -> int:
+        if self._file is None:
+            raise io.UnsupportedOperation("fileno")
+        return self._file.fileno()
+
+
 class TestCommandLine:
     def test_check(self, capsys):
         assert cli.main(["check"]) == 0
@@ -609,6 +631,30 @@ class TestCommandLine:
             runpy.run_module("tethered", run_name="__main__")
         assert exit_info.value.code == 0
         assert re.search(r"\n\d+ findings?\.\n\Z", capsys.readouterr().out)
+
+    @pytest.mark.parametrize("code", [errno.EPIPE, errno.EINVAL])
+    def test_a_reader_that_has_gone(self, tmp_path, monkeypatch, code):
+        # ``python -m tethered check | head -1``: the write fails, on POSIX
+        # with EPIPE and on Windows with EINVAL.  The status stays 0, and the
+        # descriptor is pointed at the null device, so that the flush Python
+        # makes when it exits does not fail again.
+        target = tmp_path / "stdout"
+        with target.open("w", encoding="utf-8") as file:
+            monkeypatch.setattr(
+                sys, "stdout", _GoneReader(OSError(code, "the reader has gone"), file)
+            )
+            assert cli.main(["check"]) == 0
+            os.write(file.fileno(), b"what Python flushes when it exits")
+        assert target.read_bytes() == b""
+
+    def test_a_reader_that_has_gone_from_an_output_without_a_descriptor(self, monkeypatch):
+        monkeypatch.setattr(sys, "stdout", _GoneReader(BrokenPipeError(errno.EPIPE, "Broken pipe")))
+        assert cli.main(["check"]) == 0
+
+    def test_another_error_of_the_output_is_not_swallowed(self, monkeypatch):
+        monkeypatch.setattr(sys, "stdout", _GoneReader(OSError(errno.ENOSPC, "No space left")))
+        with pytest.raises(OSError, match="No space left"):
+            cli.main(["check"])
 
 
 # ── It changes nothing ────────────────────────────────────────────────
@@ -746,6 +792,25 @@ class TestItChangesNothing:
         )
         assert result.returncode == 0, result.stderr
         assert re.search(r"\n\d+ findings?\.\n\Z", result.stdout)
+        assert result.stderr == ""
+
+    def test_the_command_when_its_reader_has_gone(self, tmp_path):
+        # A pipe nobody reads from, as ``... | head -c 0`` leaves it.
+        read_end, write_end = os.pipe()
+        os.close(read_end)
+        try:
+            result = subprocess.run(
+                [sys.executable, "-m", "tethered", "check"],
+                stdout=write_end,
+                stderr=subprocess.PIPE,
+                text=True,
+                cwd=tmp_path,
+                env=_child_env(),
+                timeout=120,
+            )
+        finally:
+            os.close(write_end)
+        assert result.returncode == 0, result.stderr
         assert result.stderr == ""
 
     def test_a_usage_error(self, tmp_path):

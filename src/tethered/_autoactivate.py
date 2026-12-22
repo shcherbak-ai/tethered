@@ -142,11 +142,16 @@ def _autoactivate_from_env() -> None:
     if found is None:
         _bootstrap(raw)  # tethered cannot be loaded here; reported there
         return
+    from tethered._policy import _inheriting
+
     claim, guardian = found
     held = claim.held()
     waited = False
+    outer = _inheriting.get()
     # (The try around the with: see _core._activation_claim.)
     try:
+        # (Whoever wrote the rules has been warned about them: not again here.)
+        _inheriting.set(True)
         try:
             with claim:
                 waited = True
@@ -162,6 +167,7 @@ def _autoactivate_from_env() -> None:
             _bootstrap(raw)
     finally:
         claim.restore(held)
+        _inheriting.set(outer)
 
 
 def _claim_and_guardian() -> tuple | None:
@@ -398,7 +404,6 @@ def _establish_unlocked(global_payload: dict) -> None:
         locked=False,
         external_subprocess_policy=external,
         _serialized_payload=_core._build_env_payload(global_dict, ()),
-        _global_payload_dict=global_dict,
         _pth_path=_core._compute_pth_path(),
         _local_hostname=_core._capture_local_hostname(),
     )
@@ -456,7 +461,7 @@ def _inherit_scopes(scopes_payload: list, *, strict: bool = False) -> None:
     _core._scopes.set((*current, *inherited))
     # Count them as active scopes: lookups made on this context's behalf in
     # other threads (asyncio's executor) are then still recorded.
-    _core._adjust_scope_count(len(inherited))
+    _core._active_scopes.extend([None] * len(inherited))
 
 
 _autoactivate_from_env()

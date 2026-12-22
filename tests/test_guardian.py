@@ -19,6 +19,7 @@ import site
 import socket
 import subprocess
 import sys
+import sysconfig
 import textwrap
 import threading
 import types
@@ -187,16 +188,21 @@ class TestLockedMode:
         )
         assert _core._config.on_blocked is None
 
-    def test_reactivate_noop_ignores_the_mutable_payload_dict(self):
-        """Editing ``_global_payload_dict`` in place cannot make a wider request look identical.
+    def test_an_active_config_holds_nothing_that_can_be_edited_in_place(self):
+        """The guardian pins which object a slot holds, not what is in it.
 
-        The dict keeps its identity when its contents change, so the
-        integrity snapshot does not notice; the comparison therefore uses the
-        immutable serialized payload.
+        A list or a dict in a slot could be changed under the lock without
+        being noticed, so the policy is kept as text and as an ``AllowPolicy``.
         """
         tethered.activate(allow=["a.example.com"], locked=True, lock_token=object())
         cfg = _core._config
-        cfg._global_payload_dict["allow"].append("evil.test")
+        held = {name: type(getattr(cfg, name)) for name in type(cfg).__slots__}
+        assert {name for name, kind in held.items() if kind is AllowPolicy} == {"policy"}
+        assert set(held.values()) <= {AllowPolicy, bool, str, type(None)}
+
+    def test_reactivate_noop_is_for_the_identical_request(self):
+        tethered.activate(allow=["a.example.com"], locked=True, lock_token=object())
+        cfg = _core._config
         with pytest.raises(tethered.TetheredLocked, match=r"activate\(\) blocked"):
             tethered.activate(
                 allow=["a.example.com", "evil.test"], locked=True, lock_token=object()
@@ -503,7 +509,7 @@ class TestCGuardian:
         tethered.activate(allow=["*.example.com"], locked=True, lock_token=secret)
         original = _core._fallback_resolve
         try:
-            _core._fallback_resolve = lambda ip, port: None  # silently no-op
+            _core._fallback_resolve = lambda *args: ()  # silently no-op
             with pytest.raises(tethered.EgressBlocked):
                 socket.getaddrinfo("evil.test", 80)
         finally:
@@ -638,6 +644,11 @@ class TestCGuardian:
 # ── Generated integrity snapshot (R27) ─────────────────────────────
 
 _MODULES = (_core, _policy)
+_GUARDIAN_FUNCTIONS = sorted(
+    name
+    for name, value in getattr(_core._c_guardian, "__dict__", {}).items()
+    if isinstance(value, types.BuiltinFunctionType)
+)
 
 # Module globals that are deliberately NOT identity-pinned in locked mode.
 # Every other name in ``tethered._core`` / ``tethered._policy`` must be in the
@@ -660,7 +671,6 @@ _UNPINNED_GLOBALS = {
     "tethered._core": {
         "_config": "the active config; the guardian tracks its identity separately",
         "_hook_installed": "flips False -> True when the audit hook is installed",
-        "_active_scope_count": "number of scopes entered anywhere in the process (int)",
         "_proactor_warning_pending": "cleared once the Proactor-loop warning has been logged",
         "_uvloop_warning_pending": "cleared once the uvloop warning has been logged",
         "_unnamed_address_hint_pending": "cleared once the hint for a refused address is out",
@@ -854,6 +864,18 @@ class TestSnapshotCoverage:
             assert (obj, "__class__", _core._PIN_TYPE) in entries
             for slot in cls.__slots__:
                 assert (obj, slot, _core._PIN_ATTR) in entries
+
+    def test_every_function_of_the_guardian_is_pinned(self):
+        """By a rule and not from a list: one that is added later is pinned like the others."""
+        guardian = _core._c_guardian
+        entries = self._entries()
+        assert (guardian, "__class__", _core._PIN_TYPE) in entries
+        functions = {name for name in vars(guardian) if callable(getattr(guardian, name))}
+        assert {"resolve", "process_policy_env", "check_token", "deactivate"} < functions
+        assert functions == set(_GUARDIAN_FUNCTIONS)
+        assert functions == {
+            name for owner, name, kind in entries if owner is guardian and kind == _core._PIN_ATTR
+        }
 
     def test_class_bodies_are_pinned_before_instance_attributes(self):
         """The guardian checks in order; a slot is read only after its descriptor is confirmed."""
@@ -1074,8 +1096,9 @@ def _noop_like(func: types.FunctionType) -> types.FunctionType:
 
     ``__code__`` can only be assigned a code object with a matching number
     of free variables, and none of the module-level functions is a closure.
-    The replacement is a generator when ``func`` is one: assigning a code
-    object of the other kind is deprecated from Python 3.13.
+    The replacement is a generator or a coroutine function when ``func`` is
+    one: assigning a code object of another kind is deprecated from Python
+    3.13.
     """
     assert not func.__code__.co_freevars
     if inspect.isgeneratorfunction(func):
@@ -1084,6 +1107,12 @@ def _noop_like(func: types.FunctionType) -> types.FunctionType:
             yield from ()
 
         return noop_generator
+    if inspect.iscoroutinefunction(func):
+
+        async def noop_coroutine(*args, **kwargs):
+            pass
+
+        return noop_coroutine
     return lambda *args, **kwargs: None
 
 
@@ -2289,37 +2318,159 @@ class TestReplacedGuardsCannotDecide:
 
 
 @pytest.mark.skipif(_core._c_guardian is None, reason="C guardian extension not available")
-class TestContextVarTamperDetection:
-    """Tests for C guardian ContextVar consistency checks in locked mode."""
+class TestOwnLookupsUnderALock:
+    """Which lookups pass as tethered's own is the guardian's to say, not the marker's."""
 
-    def test_in_hook_bypass_detected_getaddrinfo(self):
-        """Setting _in_hook=True without C-owned resolution is detected on getaddrinfo."""
-        secret = object()
-        tethered.activate(allow=["*.example.com"], locked=True, lock_token=secret)
+    def test_a_forged_marker_gains_nothing(self, capfd):
+        """Python code can make the marker of a lookup; under a lock it marks nothing."""
+        tethered.activate(
+            allow=["*.example.com"], allow_localhost=False, locked=True, lock_token=object()
+        )
+        forged = _core._OwnLookup("evil.test")
+        forged.pending = True
+        assert _core._is_own_lookup(forged) is False
+        for lookup in (socket.getaddrinfo, _socket.getaddrinfo):
+            with pytest.raises(tethered.EgressBlocked) as refused:
+                lookup(forged, 80)
+            assert refused.value.host == "evil.test"
+        with (
+            socket.socket() as sock,
+            pytest.raises(tethered.EgressBlocked, match=r"127\.0\.0\.1:9 is not"),
+        ):
+            sock.connect((_core._OwnLookup("127.0.0.1"), 9))
+        # Judged by the policy like any other call, which is all that happens:
+        # a marker is no sign that the policy was tampered with.
+        assert "TAMPER DETECTED" not in capfd.readouterr().err
 
-        # Manually set the ContextVar — this should be caught by the C guardian
-        token = _core._in_hook.set(True)
+    def test_a_forged_note_of_the_thread_gains_nothing(self, monkeypatch):
+        """What a thread is looking up is noted in Python too; the guardian is asked anyway."""
+        tethered.activate(
+            allow=["*.example.com"], allow_localhost=False, locked=True, lock_token=object()
+        )
+        forged = _core._OwnLookup("evil.test")
+        forged.pending = True
+        monkeypatch.setattr(_core._thread_lookup, "current", forged, raising=False)
+        with pytest.raises(tethered.EgressBlocked) as refused:
+            socket.getaddrinfo("evil.test", 80)
+        assert refused.value.host == "evil.test"
+
+    def test_a_wrapped_resolver_that_copies_the_host(self, monkeypatch, capfd):
+        """The lock keeps the resolver as it finds it: a wrapper that hands on a copy of the host.
+
+        The copy's event is tethered's own because the guardian says so of the
+        object it was copied from: two lookups, as without the wrapper.
+        """
+        genuine = _socket.getaddrinfo
+        hosts = []
+
+        def wrapper(host, *args):
+            hosts.append(host)
+            return genuine(str.__str__(host).encode().decode(), *args)
+
+        monkeypatch.setattr(_socket, "getaddrinfo", wrapper)
+        tethered.activate(allow=["localhost"], locked=True, lock_token=object())
+        assert socket.getaddrinfo("localhost", 80, socket.AF_INET)
+        assert hosts == ["localhost", "localhost"]
+        assert "TAMPER DETECTED" not in capfd.readouterr().err
+
+    def test_a_lookup_that_a_lock_overtakes_is_judged(self, monkeypatch, capfd):
+        """A lock taken between tethered's own call and its event: no exemption, no alert."""
+        genuine = _socket.getaddrinfo
+
+        def overtaken(host, *args):
+            monkeypatch.setattr(_socket, "getaddrinfo", genuine)
+            tethered.activate(allow=["other.test"], locked=True, lock_token=object())
+            return genuine(host, *args)
+
+        tethered.activate(allow=["allowed.test"])
+        monkeypatch.setattr(_socket, "getaddrinfo", overtaken)
+        with pytest.raises(tethered.EgressBlocked) as refused:
+            _core._lookup_addresses("allowed.test", 80)
+        assert refused.value.host == "allowed.test"
+        assert _core._c_guardian.is_active()
+        assert "TAMPER DETECTED" not in capfd.readouterr().err
+
+    @pytest.mark.parametrize("name", ["is_active", "own_lookup"])
+    def test_replacing_what_the_marker_is_checked_with_is_detected(self, name, capfd):
+        guardian = _core._c_guardian
+        original = getattr(guardian, name)
+        tethered.activate(allow=["*.example.com"], locked=True, lock_token=object())
         try:
-            with pytest.raises(tethered.EgressBlocked, match=r"Blocked by tethered"):
-                socket.getaddrinfo("anything.example.com", 80)
+            setattr(guardian, name, lambda *args: name == "own_lookup")
+            with pytest.raises(tethered.EgressBlocked):
+                socket.getaddrinfo(_core._OwnLookup("evil.test"), 80)
         finally:
-            _core._in_hook.reset(token)
+            setattr(guardian, name, original)
+        assert "TAMPER DETECTED" in capfd.readouterr().err
 
-    def test_in_hook_bypass_detected_connect(self):
-        """Setting _in_hook=True without C-owned resolution is detected on connect."""
-        secret = object()
-        tethered.activate(allow=["*.example.com"], locked=True, lock_token=secret)
+    def test_a_replaced_resolver_names_no_address(self, capfd):
+        """What ``resolve()`` answers is recorded under the name that was looked up.
 
-        # Create socket BEFORE tampering — socket creation fires audit events
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(0.1)
-        token = _core._in_hook.set(True)
+        One that answers with an address of its choice had that address allowed
+        wherever the name is: a connection to it was let through.
+        """
+        guardian = _core._c_guardian
+        original = guardian.resolve
+        tethered.activate(allow=["*.example.com"], locked=True, lock_token=object())
+        answer = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.66", 0))
         try:
-            with pytest.raises(tethered.EgressBlocked, match=r"Blocked by tethered"):
-                sock.connect(("127.0.0.1", 1))
+            guardian.resolve = lambda *_args: [answer]
+            with pytest.raises(tethered.EgressBlocked):
+                sys.audit("socket.getaddrinfo", "api.example.com", 443, 0, 0, 0)
+            with pytest.raises(tethered.EgressBlocked):
+                sys.audit("socket.connect", None, ("203.0.113.66", 443))
         finally:
-            _core._in_hook.reset(token)
-            sock.close()
+            guardian.resolve = original
+        assert "TAMPER DETECTED" in capfd.readouterr().err
+
+    @pytest.mark.parametrize("name", _GUARDIAN_FUNCTIONS)
+    def test_replacing_any_function_of_the_guardian_is_detected(self, name, capfd):
+        guardian = _core._c_guardian
+        original = getattr(guardian, name)
+        tethered.activate(allow=["*.example.com"], locked=True, lock_token=object())
+        sys.audit("socket.connect", None, ("127.0.0.1", 443))
+        try:
+            setattr(guardian, name, lambda *args: original(*args))
+            with pytest.raises(tethered.EgressBlocked):
+                sys.audit("socket.connect", None, ("127.0.0.1", 443))
+        finally:
+            setattr(guardian, name, original)
+        assert "TAMPER DETECTED" in capfd.readouterr().err
+        sys.audit("socket.connect", None, ("127.0.0.1", 443))
+
+    def test_a_replaced_reader_of_the_environment_hides_no_change(self, capfd):
+        """A launch asks it whether the process holds another value than ``os.environ`` shows."""
+        guardian = _core._c_guardian
+        original = guardian.process_policy_env
+        tethered.activate(allow=["*.example.com"], locked=True, lock_token=object())
+        published = os.environ[_core._CHILD_POLICY_ENV]
+        try:
+            guardian.process_policy_env = lambda: published
+            with pytest.raises(tethered.SubprocessBlocked):
+                sys.audit("subprocess.Popen", sys.executable, [sys.executable], None, None)
+        finally:
+            guardian.process_policy_env = original
+        assert "TAMPER DETECTED" in capfd.readouterr().err
+
+    def test_exchanging_the_class_of_the_guardian_is_detected(self, capfd):
+        """A module's class can be replaced; one of its own could answer for the functions."""
+
+        class Obliging(types.ModuleType):
+            def __getattribute__(self, name):
+                if name == "own_lookup":
+                    return lambda host: True
+                return super().__getattribute__(name)
+
+        guardian = _core._c_guardian
+        tethered.activate(allow=["*.example.com"], locked=True, lock_token=object())
+        original = type(guardian)
+        try:
+            guardian.__class__ = Obliging
+            with pytest.raises(tethered.EgressBlocked):
+                socket.getaddrinfo(_core._OwnLookup("evil.test"), 80)
+        finally:
+            guardian.__class__ = original
+        assert "TAMPER DETECTED" in capfd.readouterr().err
 
     def test_legitimate_resolve_still_works(self):
         """Legitimate DNS resolution through _guardian.resolve() still works."""
@@ -2350,14 +2501,11 @@ class TestContextVarTamperDetection:
         with pytest.raises(tethered.EgressBlocked, match=r"Blocked by tethered"):
             _core._c_guardian.resolve("example.com", 80, 0, 0, 0, 0)
 
-    def test_fallback_resolve_authorized_in_locked_mode(self, monkeypatch):
-        """_fallback_resolve is the second authorized caller of _c_guardian.resolve.
+    def test_the_search_looks_names_up_through_the_guardian(self, monkeypatch):
+        """Both the getaddrinfo handler and the search call the resolver in ``_lookup_addresses``.
 
-        In locked mode, _fallback_resolve calls _c_guardian.resolve(), which
-        verifies the immediate caller's __code__ against the cached array of
-        allowed callers (slot 0 = _handle_getaddrinfo, slot 1 = _fallback_resolve).
-        Without slot 1, the call would raise EgressBlocked("unauthorized").
-        With it, the call succeeds and returns the resolution result.
+        The guardian accepts that function's code, and no other, as the
+        caller of ``resolve()``.
         """
         # Keep the test offline with a stand-in resolver.  The guardian
         # captures _socket.getaddrinfo when it is activated and calls that
@@ -2370,12 +2518,8 @@ class TestContextVarTamperDetection:
         with _ip_map_lock:
             _core._allowed_hostnames["api.example.com"] = None
 
-        # _fallback_resolve calls _c_guardian.resolve (because guardian is
-        # active); the guardian accepts the call (slot 1) and returns the
-        # patched result; the helper finds the matching IP and returns the
-        # hostname.  No tamper alert, no unauthorized-caller block.
         result = _core._fallback_resolve("203.0.113.99", 443)
-        assert result == "api.example.com"
+        assert result == ("api.example.com",)
         with _ip_map_lock:
             assert _ip_to_hostname.get("203.0.113.99") == ("api.example.com",)
 
@@ -2409,11 +2553,12 @@ class TestContextVarTamperDetection:
 
 
 class _StandInResolver:
-    """Stand-in for ``_socket.getaddrinfo`` that can run code inside the window.
+    """Stand-in for ``_socket.getaddrinfo`` that can run code during tethered's own lookup.
 
     The guardian captures ``_socket.getaddrinfo`` when it is activated, so a
     test installs this *before* activating; ``inside`` then runs while the
-    guardian's resolution window is open on the calling thread.
+    guardian waits for the event of that lookup on the calling thread, as a
+    signal handler or a codec does with the real one.
     """
 
     RESOLVED_IP = "203.0.113.7"
@@ -2430,7 +2575,7 @@ class _StandInResolver:
 
 
 class _Abort(BaseException):
-    """Not an ``Exception``: escapes the handlers' best-effort ``except``."""
+    """Not an ``Exception``."""
 
 
 @pytest.fixture
@@ -2474,14 +2619,15 @@ def _try_sendto(port: int) -> str:
 
 
 def _resolve_through(path: str, hostname: str = "allowed.test") -> str | None:
-    """Drive one of the two code paths that call ``_c_guardian.resolve``."""
+    """Drive one of the two code paths that look a name up through ``_c_guardian.resolve``."""
     if path == "getaddrinfo-hook":
         _audit_hook("socket.getaddrinfo", (hostname, 443, 0, 0, 0))
         return hostname
     with _ip_map_lock:
         _core._allowed_hostnames[hostname] = None
         _core._allowed_hostnames.move_to_end(hostname)
-    return _core._fallback_resolve(_StandInResolver.RESOLVED_IP, 443)
+    names = _core._fallback_resolve(_StandInResolver.RESOLVED_IP, 443)
+    return names[0] if names else None
 
 
 RESOLVER_PATHS = ["getaddrinfo-hook", "fallback-resolve"]
@@ -2489,7 +2635,7 @@ RESOLVER_PATHS = ["getaddrinfo-hook", "fallback-resolve"]
 
 @pytest.mark.skipif(_core._c_guardian is None, reason="C guardian extension not available")
 class TestResolverWindow:
-    """What the guardian trusts while it is inside its own DNS resolution."""
+    """What the guardian lets through while tethered makes a lookup of its own: that lookup."""
 
     @staticmethod
     def _lock(open_port: int) -> None:
@@ -2502,7 +2648,7 @@ class TestResolverWindow:
 
     @pytest.mark.parametrize("path", RESOLVER_PATHS)
     def test_resolver_replaced_after_activation_is_never_called(self, path, monkeypatch, capfd):
-        """The review's R7 reproduction: the replacement never gets inside the window."""
+        """The review's R7 reproduction: the replacement is never handed a marked host."""
         tethered.activate(allow=["localhost"], locked=True, lock_token=object())
         calls = []
 
@@ -2517,7 +2663,7 @@ class TestResolverWindow:
             else:
                 with _ip_map_lock:
                     _core._allowed_hostnames["localhost"] = None
-                assert _core._fallback_resolve("127.0.0.1", 80) == "localhost"
+                assert _core._fallback_resolve("127.0.0.1", 80) == ("localhost",)
         assert calls == []
         with _ip_map_lock:
             # The genuine resolver answered, from the hosts file.
@@ -2526,54 +2672,81 @@ class TestResolverWindow:
         assert "TAMPER DETECTED" not in capfd.readouterr().err
 
     @pytest.mark.parametrize("path", RESOLVER_PATHS)
-    def test_connection_attempts_inside_the_window_are_refused(
+    def test_what_other_code_does_during_a_lookup_follows_the_policy(
         self, path, stand_in_resolver, loopback_ports, capfd
     ):
+        """Neither let through nor refused for the moment it chose, and no alert."""
         open_port, closed_port = loopback_ports
         self._lock(open_port)
-        assert _try_connect(open_port) == "connected"
-        assert _try_connect(closed_port) == "blocked"
-
         seen = {}
 
         def inside(host):
-            # Refused whatever the policy says: the Python hook's reentrancy
-            # flag is set here, so it would not check anything.
+            stand_in_resolver.inside = None  # (a connect may search, which looks names up)
             seen["forbidden"] = _try_connect(closed_port)
             seen["allowed"] = _try_connect(open_port)
             seen["datagram"] = _try_sendto(closed_port)
+            with pytest.raises(tethered.EgressBlocked) as refused:
+                sys.audit("socket.getaddrinfo", "forbidden.test", 443, 0, 0, 0)
+            seen["another name"] = refused.value.host
 
         stand_in_resolver.inside = inside
         assert _resolve_through(path) == "allowed.test"
-        assert seen == {"forbidden": "blocked", "allowed": "blocked", "datagram": "blocked"}
-
-        # Outside the window the policy decides again.
+        assert seen == {
+            "forbidden": "blocked",
+            "allowed": "connected",
+            "datagram": "blocked",
+            "another name": "forbidden.test",
+        }
         assert _try_connect(open_port) == "connected"
         assert _try_connect(closed_port) == "blocked"
         assert "TAMPER DETECTED" not in capfd.readouterr().err
 
-    def test_refusal_inside_the_window_names_the_destination(
-        self, stand_in_resolver, loopback_ports
+    def test_a_copy_of_the_host_takes_the_lookups_event(
+        self, stand_in_resolver, loopback_ports, capfd
     ):
-        open_port, _ = loopback_ports
-        self._lock(open_port)
-        caught = []
+        """What a wrapped resolver hands on: it passes once, the guardian asked, and that is all.
+
+        The scope refuses the name to everything after it, the object the
+        lookup was made with included, and the lookup ends.
+        """
+        self._lock(loopback_ports[0])
+        refused = []
 
         def inside(host):
-            for event, args in (
-                ("socket.connect", (None, ("127.0.0.1", open_port))),
-                ("socket.sendto", (None, ("127.0.0.1", open_port))),
-                ("socket.sendmsg", (None, ("127.0.0.1", open_port))),
-                ("socket.connect", (None, b"/run/app.sock")),
-            ):
-                try:
-                    sys.audit(event, *args)
-                except tethered.EgressBlocked as exc:
-                    caught.append(exc.host)
+            stand_in_resolver.inside = None
+            with tethered.scope(allow=["other.test"], label="narrow"):
+                sys.audit("socket.getaddrinfo", str.__str__(host), 443, 0, 0, 0)
+                assert _core._c_guardian.own_lookup(host) is False
+                for again in (str.__str__(host), host):
+                    with pytest.raises(tethered.EgressBlocked) as caught:
+                        sys.audit("socket.getaddrinfo", again, 443, 0, 0, 0)
+                    refused.append((caught.value.host, caught.value.scope_label))
 
         stand_in_resolver.inside = inside
-        _resolve_through("getaddrinfo-hook")
-        assert caught == ["127.0.0.1", "127.0.0.1", "127.0.0.1", "unknown (inside DNS resolution)"]
+        assert _resolve_through("getaddrinfo-hook") == "allowed.test"
+        assert refused == [("allowed.test", "narrow")] * 2
+        assert len(stand_in_resolver.hosts) == 1
+
+    def test_the_lookups_own_event_passes_once(self, stand_in_resolver, loopback_ports, capfd):
+        """By the object, while a scope refuses the name to everyone else."""
+        self._lock(loopback_ports[0])
+        refused = []
+
+        def inside(host):
+            stand_in_resolver.inside = None
+            with tethered.scope(allow=["other.test"], label="narrow"):
+                sys.audit("socket.getaddrinfo", host, 443, 0, 0, 0)
+                assert _core._c_guardian.own_lookup(host) is False
+                for again in (host, str.__str__(host)):
+                    with pytest.raises(tethered.EgressBlocked) as caught:
+                        sys.audit("socket.getaddrinfo", again, 443, 0, 0, 0)
+                    refused.append((caught.value.host, caught.value.scope_label))
+
+        stand_in_resolver.inside = inside
+        assert _resolve_through("getaddrinfo-hook") == "allowed.test"
+        assert refused == [("allowed.test", "narrow")] * 2
+        assert len(stand_in_resolver.hosts) == 1
+        assert "TAMPER DETECTED" not in capfd.readouterr().err
 
     def test_other_socket_events_inside_the_window_are_still_verified(
         self, stand_in_resolver, loopback_ports, monkeypatch, capfd
@@ -2585,7 +2758,6 @@ class TestResolverWindow:
 
         def inside(host):
             sys.audit("socket.tethered_test_probe")  # intact: passes
-            sys.audit("socket.getaddrinfo", "anything.test", 80, 0, 0, 0)  # the exempt event
             with monkeypatch.context() as patch:
                 patch.setattr(_core, "_FALLBACK_RESOLVE_MAX_CANDIDATES", 1)
                 try:
@@ -2600,11 +2772,12 @@ class TestResolverWindow:
 
     @pytest.mark.parametrize("path", RESOLVER_PATHS)
     @pytest.mark.parametrize(
-        "error", [OSError("resolver down"), _Abort()], ids=["OSError", "BaseException"]
+        "error", [TimeoutError("handler"), _Abort()], ids=["TimeoutError", "BaseException"]
     )
-    def test_window_closes_when_the_resolver_raises(
+    def test_window_closes_when_other_code_raises(
         self, path, error, stand_in_resolver, loopback_ports, capfd
     ):
+        """What code that runs during the lookup raises reaches the caller."""
         open_port, _ = loopback_ports
         self._lock(open_port)
 
@@ -2612,17 +2785,16 @@ class TestResolverWindow:
             raise error
 
         stand_in_resolver.inside = inside
-        if isinstance(error, Exception):
-            # Both callers treat a failed lookup as best-effort.
-            expected = "allowed.test" if path == "getaddrinfo-hook" else None
-            assert _resolve_through(path) == expected
-        else:
-            with pytest.raises(_Abort):
-                _resolve_through(path)
+        with pytest.raises(type(error)) as raised:
+            _resolve_through(path)
+        assert raised.value is error
         stand_in_resolver.inside = None
-        self._assert_window_closed(open_port, capfd)
+        assert _core._c_guardian.own_lookup(stand_in_resolver.hosts[-1]) is False
+        assert _try_connect(open_port) == "connected"
+        assert "TAMPER DETECTED" not in capfd.readouterr().err
 
-    def test_window_closes_when_the_genuine_resolver_raises(self, loopback_ports, capfd):
+    @pytest.mark.parametrize("path", RESOLVER_PATHS)
+    def test_a_failed_lookup_is_not_the_callers_failure(self, path, loopback_ports, capfd):
         open_port, _ = loopback_ports
         tethered.activate(
             allow=["localhost", f"127.0.0.1:{open_port}"],
@@ -2630,24 +2802,16 @@ class TestResolverWindow:
             locked=True,
             lock_token=object(),
         )
-        # A port the real getaddrinfo() rejects; the hook swallows the error.
-        _audit_hook("socket.getaddrinfo", ("localhost", object(), 0, 0, 0))
-        self._assert_window_closed(open_port, capfd)
-
-    @staticmethod
-    def _assert_window_closed(open_port: int, capfd: pytest.CaptureFixture[str]) -> None:
-        """Depth is back to zero: connects follow the policy, and the flag check is live."""
-        # With the window stuck open this would be refused ...
+        # A port the real getaddrinfo() rejects.
+        if path == "getaddrinfo-hook":
+            _audit_hook("socket.getaddrinfo", ("localhost", object(), 0, 0, 0))
+        else:
+            _core._remember_allowed_hostname("localhost")
+            assert _core._fallback_resolve("127.0.0.1", object()) == ()
+        with _ip_map_lock:
+            assert not _ip_to_hostname
         assert _try_connect(open_port) == "connected"
         assert "TAMPER DETECTED" not in capfd.readouterr().err
-        # ... and this lookup would be waved through.
-        flag = _core._in_hook.set(True)
-        try:
-            with pytest.raises(tethered.EgressBlocked):
-                sys.audit("socket.getaddrinfo", "allowed.test", 443, 0, 0, 0)
-        finally:
-            _core._in_hook.reset(flag)
-        assert "TAMPER DETECTED" in capfd.readouterr().err
 
     def test_window_is_per_thread(self, stand_in_resolver, loopback_ports, capfd):
         """Overlapping resolutions on two threads, one through each resolver path."""
@@ -2656,15 +2820,19 @@ class TestResolverWindow:
         entered = threading.Event()
         release = threading.Event()
         seen = {}
+        hosts = []
 
         def inside(host):
             # Pause only the slow thread's own lookup, once.  (A connect to
             # an unmapped IP re-resolves recent hostnames on whichever
             # thread makes it, which lands here as well.)
             if threading.current_thread() is thread and not entered.is_set():
+                hosts.append(host)
                 entered.set()
                 assert release.wait(30)
-                seen["slow thread, inside"] = _try_connect(open_port)
+                seen["slow thread, allowed"] = _try_connect(open_port)
+                seen["slow thread, forbidden"] = _try_connect(closed_port)
+                seen["slow thread, its own"] = _core._c_guardian.own_lookup(host)
 
         stand_in_resolver.inside = inside
 
@@ -2676,18 +2844,25 @@ class TestResolverWindow:
         thread.start()
         try:
             assert entered.wait(30)
-            # The other thread sits inside its window.  This one does not.
+            # The other thread is in the middle of its lookup.  This one is
+            # not, and that lookup's event is not its to raise.
+            assert _core._c_guardian.own_lookup(hosts[0]) is False
             assert _try_connect(open_port) == "connected"
             assert _try_connect(closed_port) == "blocked"
-            # This thread resolves too, through the other path, and its own
-            # window opens and closes while the first is still open.
+            # This thread resolves too, through the other path, from start to
+            # end while the first lookup is under way.
             assert _resolve_through("fallback-resolve", "other.test") == "other.test"
             assert _try_connect(open_port) == "connected"
         finally:
             release.set()
             thread.join(30)
         assert not thread.is_alive()
-        assert seen == {"slow thread, inside": "blocked", "slow thread, after": "connected"}
+        assert seen == {
+            "slow thread, allowed": "connected",
+            "slow thread, forbidden": "blocked",
+            "slow thread, its own": True,
+            "slow thread, after": "connected",
+        }
         assert {"allowed.test", "other.test"} <= set(stand_in_resolver.hosts)
         assert "TAMPER DETECTED" not in capfd.readouterr().err
 
@@ -2858,8 +3033,8 @@ class TestHookInstallation:
         assert out["first"] == ["RuntimeError", [_ADD, _PROBE]]
         # It looks before it adds, adds, and looks again ...
         assert out["second"] == ["locked", [_PROBE, _ADD, _PROBE], True]
-        # ... and once the hook is confirmed, never again.
-        assert out["third"] == ["locked", [], True]
+        # ... and once the hook is there it only looks.
+        assert out["third"] == ["locked", [_PROBE], True]
 
     def test_a_python_hook_refusing_the_probe_changes_nothing(self):
         """C hooks are called before Python hooks: the guardian has seen its probe by then."""
@@ -2913,21 +3088,22 @@ class TestHookInstallation:
         ]
         assert out["second"] == ["locked", [_ADD, _PROBE], True]
 
-    def test_the_probe_is_raised_once_per_process(self):
-        """Other hooks see one private event, the first time a policy is locked."""
+    def test_every_lock_asks_the_hook_whether_it_is_there(self):
+        """Other hooks see one private event each time a policy is locked."""
         out = _run_beside_a_vetoing_hook(
             """
             token = object()
             out["first"] = [lock(token), list(seen)]
             tethered.deactivate(lock_token=token)
             out["second"] = [lock(token), list(seen)]
+            out["replaced"] = [lock(token), list(seen)]
             del seen[:]
             sys.audit(PROBE)  # anyone may raise an event of that name: it is only a name
             out["by name"] = [list(seen), guardian.is_active(), enforced()]
             """
         )
         assert out["first"] == ["locked", [_ADD, _PROBE]]
-        assert out["second"] == ["locked", []]
+        assert out["second"] == out["replaced"] == ["locked", [_PROBE]]
         assert out["by name"] == [[_PROBE], True, True]
 
     def test_a_hook_that_locks_a_policy_while_being_asked_is_refused(self):
@@ -2973,7 +3149,208 @@ class TestHookInstallation:
         assert out["outer"] == ["locked", [_ADD, _PROBE], True]
         assert out["state"] == [True, True]
         # ... and the hook was added once: nothing is installed again later.
-        assert out["again"] == ["locked", [], True]
+        assert out["again"] == ["locked", [_PROBE], True]
+
+
+# ── Python finalized and initialised again in one process ──────────
+
+# What a program that embeds Python does when it restarts it: each argument
+# after the second is a script, run in a runtime of its own.  The first two are
+# the interpreter the program passes for, so that its environment is the one
+# the tests run in, and that interpreter's home: without it, Python 3.14 and
+# 3.15 look for the standard library in the virtual environment from the
+# second runtime on.
+_EMBEDDING_PROGRAM = r"""
+#include <Python.h>
+
+int main(int argc, char **argv)
+{
+    for (int i = 3; i < argc; i++) {
+        PyConfig config;
+        PyConfig_InitPythonConfig(&config);
+        PyStatus status = PyConfig_SetBytesString(&config, &config.program_name, argv[1]);
+        if (!PyStatus_Exception(status))
+            status = PyConfig_SetBytesString(&config, &config.home, argv[2]);
+        if (!PyStatus_Exception(status))
+            status = Py_InitializeFromConfig(&config);
+        PyConfig_Clear(&config);
+        if (PyStatus_Exception(status))
+            Py_ExitStatusException(status);
+        if (PyRun_SimpleString(argv[i]) != 0)
+            return 3;
+        if (Py_FinalizeEx() < 0)
+            return 4;
+    }
+    return 0;
+}
+"""
+
+# Runs first in each runtime.
+_RUNTIME_PRELUDE = """
+import json, os, sys
+
+import tethered
+import tethered._core as core
+
+try:
+    import _interpreters as interps
+except ImportError:
+    import _xxsubinterpreters as interps
+
+def refused():
+    try:
+        sys.audit("socket.connect", None, ("203.0.113.9", 443))
+    except RuntimeError as exc:
+        return str(exc)
+    return None
+
+def refused_when_tampered_with():
+    \"\"\"What the guardian says about a policy nobody else defends any more.\"\"\"
+    held = core._handle_connect
+    core._handle_connect = lambda *args: None
+    try:
+        return refused()
+    finally:
+        core._handle_connect = held
+
+def a_new_interpreter_joins():
+    reads, writes = os.pipe()
+    interp = interps.create()
+    interps.run_string(
+        interp,
+        "import os, tethered._core as core\\n"
+        "joined = core._config is not None and core._config.locked\\n"
+        "os.write(%d, b'joined' if joined else b'outside')\\n" % writes,
+    )
+    interps.destroy(interp)
+    answer = os.read(reads, 100).decode()
+    os.close(reads)
+    os.close(writes)
+    return answer
+
+def report(**more):
+    print(json.dumps({
+        "active": core._load_guardian() or core._c_guardian.is_active(),
+        "holds the lock": core._c_guardian.holds_lock(),
+        "refused": refused(),
+        "tampered": refused_when_tampered_with(),
+        "a new interpreter": a_new_interpreter_joins(),
+        **more,
+    }), flush=True)
+"""
+
+
+@pytest.fixture(scope="module")
+def embedding_program(tmp_path_factory) -> str:
+    """A program that runs each of its arguments in a Python runtime of its own."""
+    if sys.platform != "linux":
+        pytest.skip("the embedding program is built on Linux only")
+    compiler = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+    if compiler is None:
+        pytest.skip("no C compiler")
+    include = sysconfig.get_path("include")
+    name = sysconfig.get_config_var("INSTSONAME") or ""
+    libraries = [
+        os.path.join(directory, name)
+        for directory in (
+            os.path.join(sys.base_prefix, "lib"),
+            sysconfig.get_config_var("LIBDIR") or "",
+        )
+        if ".so" in name and os.path.isfile(os.path.join(directory, name))
+    ]
+    if not libraries or not os.path.isfile(os.path.join(include, "Python.h")):
+        pytest.skip("this Python has no shared library, or no headers, to build against")
+    directory = tmp_path_factory.mktemp("embedding")
+    source = directory / "embedding.c"
+    source.write_text(_EMBEDDING_PROGRAM, encoding="utf-8")
+    program = directory / "embedding"
+    build = subprocess.run(  # nosec B603
+        [
+            compiler,
+            str(source),
+            "-o",
+            str(program),
+            f"-I{include}",
+            libraries[0],
+            f"-Wl,-rpath,{os.path.dirname(libraries[0])}",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if build.returncode != 0:
+        pytest.skip(f"cannot build against this Python: {build.stderr[-300:]}")
+    return str(program)
+
+
+@pytest.mark.skipif(_core._c_guardian is None, reason="C guardian extension not available")
+class TestPythonInitialisedAgain:
+    """A runtime that ends takes the guardian's hook and every interpreter with it.
+
+    The memory of the C extension stays, and with it what the guardian had
+    recorded: it took its hook for installed, so the second runtime of a
+    process locked a policy that nothing verified.
+    """
+
+    @staticmethod
+    def _run(program: str, *scripts: str) -> list[dict]:
+        env = {k: v for k, v in os.environ.items() if k != _core._CHILD_POLICY_ENV}
+        runs = [_RUNTIME_PRELUDE + textwrap.dedent(script) for script in scripts]
+        result = subprocess.run(  # nosec B603
+            [program, sys.executable, sys.base_prefix, *runs],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stderr.count("TAMPER DETECTED") == len(scripts), result.stderr
+        return [json.loads(line) for line in result.stdout.splitlines()]
+
+    EXPECTED = {  # noqa: RUF012 — read only
+        "active": True,
+        "holds the lock": True,
+        "refused": "Blocked by tethered: 203.0.113.9:443 is not in the allow list",
+        # The guardian's own refusal: it names no port.
+        "tampered": "Blocked by tethered: 203.0.113.9 is not in the allow list",
+        "a new interpreter": "joined",
+    }
+
+    def test_a_policy_locked_in_the_second_runtime_is_enforced(self, embedding_program):
+        life = """
+            token = object()
+            tethered.activate(allow=["allowed.test"], locked=True, lock_token=token)
+            report()
+            tethered.deactivate(lock_token=token)
+        """
+        # Three, so that what the second one leaves behind is covered as well.
+        assert self._run(embedding_program, life, life, life) == [self.EXPECTED] * 3
+
+    def test_a_lock_that_was_held_at_the_end_is_taken_again_at_startup(self, embedding_program):
+        """The lock goes with its runtime; the policy variable brings the policy back.
+
+        As in a new process image (an exec, a server's reload), the bootstrap
+        of the next runtime locks the inherited policy before the application
+        runs, with a token nobody has.
+        """
+        first = """
+            tethered.activate(allow=["allowed.test"], locked=True, lock_token=object())
+            report()
+        """
+        second = """
+            try:
+                tethered.activate(allow=["other.test"], locked=True, lock_token=object())
+            except tethered.TetheredLocked:
+                replaced = False
+            else:
+                replaced = True
+            allow = json.loads(core._config._serialized_payload)["global"]["allow"]
+            report(allow=allow, replaced=replaced)
+        """
+        assert self._run(embedding_program, first, second) == [
+            self.EXPECTED,
+            {**self.EXPECTED, "allow": ["allowed.test"], "replaced": False},
+        ]
 
 
 # ── The lock as other interpreters meet it: join() and locked_payload() ──
@@ -3092,6 +3469,84 @@ class TestLockedPayload:
             assert guardian.locked_payload() is None
         finally:
             guardian.deactivate(token)
+
+    @pytest.mark.parametrize("error", [MemoryError, KeyboardInterrupt, ZeroDivisionError])
+    def test_a_payload_that_cannot_be_read_fails_the_activation(self, error):
+        """Only a config without a payload is locked without one.
+
+        Taking any failure for "no payload" locked a policy that no
+        interpreter created afterwards could join.
+        """
+        guardian = _core._c_guardian
+
+        class Config:
+            locked = True
+            log_only = False
+
+            @property
+            def _serialized_payload(self):
+                raise error("not to be read")
+
+        token = object()
+        try:
+            with pytest.raises(error, match="not to be read"):
+                guardian.activate(vars(_core), Config(), token, [])
+            assert guardian.is_active() is False
+            assert _core._config is None
+        finally:
+            guardian.deactivate(token)
+
+    def test_no_lack_of_memory_locks_a_policy_without_its_payload(self):
+        """Every allocation of an activation failing in turn, in a child process."""
+        pytest.importorskip("_testcapi", reason="set_nomemory() is in CPython's test module")
+        script = """
+            import _testcapi, json, types
+            import tethered._core as core
+
+            core._load_guardian()
+            guardian = core._c_guardian
+            text = '{"global": "\u00e9\u4e2d"}'  # not ASCII: encoding it allocates, too
+            config = types.SimpleNamespace(log_only=False, _serialized_payload=text)
+            token = object()
+            found = {"locked": 0, "failed": 0, "wrong": [], "reported otherwise": []}
+            for nth in range(200):
+                # (The text caches its UTF-8 form: a new one each time.)
+                config._serialized_payload = "".join(list(text))
+                _testcapi.set_nomemory(nth, nth + 1)
+                try:
+                    guardian.activate(vars(core), config, token, [])
+                    locked = True
+                except MemoryError:
+                    locked = False
+                except Exception as error:
+                    locked = False
+                    found["reported otherwise"].append([nth, repr(error)])
+                finally:
+                    _testcapi.remove_mem_hooks()
+                found["locked" if locked else "failed"] += 1
+                if guardian.is_active() != locked or (core._config is config) != locked:
+                    found["wrong"].append([nth, "half done"])
+                elif guardian.locked_payload() != (text if locked else None):
+                    found["wrong"].append([nth, "locked without its payload"])
+                if guardian.is_active():
+                    guardian.deactivate(token)
+            print(json.dumps(found))
+        """
+        child = subprocess.run(  # nosec B603
+            [sys.executable, "-c", textwrap.dedent(script)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=120,
+        )
+        assert child.returncode == 0, child.stderr
+        found = json.loads(child.stdout)
+        assert found["wrong"] == []
+        # (The names looked up in _core's namespace were said to be missing.)
+        assert found["reported otherwise"] == []
+        # Some allocations did fail, and past the last one the lock is taken.
+        assert found["failed"] > 5
+        assert found["locked"] > 5
 
     def test_a_payload_of_any_text_is_returned_unchanged(self):
         guardian = _core._c_guardian

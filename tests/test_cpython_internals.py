@@ -15,13 +15,20 @@ anything, or calls something that stays on loopback.
 
 from __future__ import annotations
 
+import _socket
 import contextlib
 import contextvars
+import ctypes
+import inspect
 import json
+import logging
+import logging.handlers
 import multiprocessing
 import os
+import queue
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -31,6 +38,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+import tethered
 import tethered._core as _core
 from tethered._autoactivate import _in_subinterpreter
 from tethered._core import _CHILD_POLICY_ENV
@@ -151,6 +159,17 @@ class TestSocketEvents:
             "and the caller's flags are not part of it" + self.ROW
         )
 
+    def test_getaddrinfo_raises_its_event_with_the_host_object_it_was_given(self):
+        """Not with a copy, and not with what the codec made of it."""
+        host = _core._OwnLookup("localhost")
+        ((_event, args),) = _stopped(
+            ("socket.getaddrinfo",), lambda: _socket.getaddrinfo(host, 80, 0, 0, 0, 0)
+        )
+        assert args[0] is host, (
+            "the audit hook knows tethered's own lookup by the host object in its event"
+            + _row("the event and the errors of tethered's own lookups")
+        )
+
     @pytest.mark.parametrize("call", ["connect", "connect_ex"])
     def test_a_connection_names_the_socket_and_the_address(self, call):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -181,12 +200,181 @@ class TestSocketEvents:
             f"{call.__name__}() raises {event} with (host,)" + self.ROW
         )
 
+    def test_the_two_special_hosts_are_addresses(self):
+        """``_special_host_address`` says which; for AF_INET the documentation does too."""
+        row = _row("the special hosts")
+        tethered.activate(allow=["255.255.255.255"])  # the test suite's guard refuses the lookup
+        assert socket.gethostbyname("<broadcast>") == "255.255.255.255", (
+            "'<broadcast>' is INADDR_BROADCAST and is never looked up" + row
+        )
+        tethered.activate(allow=["255.255.255.255"], log_only=True)
+        for call in (socket.gethostbyname, socket.gethostbyname_ex, socket.gethostbyaddr):
+            seen = _stopped(
+                ("socket.gethostbyname", "socket.gethostbyaddr"),
+                lambda call=call: call("<broadcast>"),
+            )
+            assert seen[0][1] == ("<broadcast>",), "the event carries the text" + row
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.bind(("", 0))
+            assert sock.getsockname()[0] == "0.0.0.0", "'' is INADDR_ANY" + row  # nosec B104
+        try:
+            sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+        except OSError:
+            pytest.skip("IPv6 not supported on this system")
+        with sock:
+            seen, handler = _stop_at("socket.connect")
+            with _audit(handler), pytest.raises(OSError, match="address family mismatched"):
+                sock.connect(("<broadcast>", 9))
+            assert not seen, "AF_INET6 has no '<broadcast>', and no event is raised for it" + row
+            try:
+                sock.bind(("", 0))
+            except OSError:
+                pytest.skip("IPv6 not available on this system")
+            assert sock.getsockname()[0] == "::", "on AF_INET6 '' is IN6ADDR_ANY" + row
+
     def test_a_new_socket_raises_socket_new(self):
         seen, handler = _stop_at("socket.__new__")
         with _audit(handler), pytest.raises(_Stop):
             socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         assert [event for event, _args in seen] == ["socket.__new__"], (
             "the one-time event-loop warnings are given at socket.__new__" + self.ROW
+        )
+
+
+# What a signal handler raises while C code runs, seen from the frame that
+# called the C code.  (In a process of its own: only the main thread can
+# install a handler.)
+_RAISED_BY_A_HANDLER = """
+import signal, sys
+
+def handler(*_):
+    raise TimeoutError
+
+def call():
+    try:
+        signal.raise_signal(signal.SIGINT)
+    except TimeoutError as exc:
+        below = exc.__traceback__.tb_next
+        print(below is not None and below.tb_frame.f_code is handler.__code__)
+
+signal.signal(signal.SIGINT, handler)
+call()
+"""
+
+_HANDED_THE_FRAME = """
+import signal, time
+
+def handler(signum, frame):
+    raise TimeoutError
+
+def in_a_call_of_c_code():
+    signal.raise_signal(signal.SIGINT)
+
+def while_c_code_waits():
+    signal.setitimer(signal.ITIMER_REAL, 0.05)
+    time.sleep(30)
+
+def between_two_instructions():
+    signal.setitimer(signal.ITIMER_REAL, 0.05)
+    while True:
+        pass
+
+def check(interrupted):
+    try:
+        interrupted()
+    except TimeoutError as exc:
+        above, own = exc.__traceback__, exc.__traceback__.tb_next
+        while own.tb_next is not None:
+            above, own = own, own.tb_next
+        given = own.tb_frame.f_locals
+        print(
+            above.tb_frame.f_code is interrupted.__code__
+            and type(given["signum"]) is int
+            and given["frame"] is above.tb_frame
+        )
+
+signal.signal(signal.SIGINT, handler)
+check(in_a_call_of_c_code)
+if hasattr(signal, "setitimer"):
+    signal.signal(signal.SIGALRM, handler)
+    check(while_c_code_waits)
+    check(between_two_instructions)
+"""
+
+
+class TestErrorsOfALookup:
+    """Whose error it is that comes out of tethered's own call of the resolver.
+
+    ``_lookup_addresses`` passes over what the resolver raises and nothing
+    else, and tells the two apart by the traceback: C code adds no frame to
+    it, and a signal handler or an audit hook, being Python code, does.
+    """
+
+    ROW = _row("the event and the errors of tethered's own lookups")
+
+    @staticmethod
+    def _error_of(call: Callable[[], object]) -> BaseException:
+        try:
+            call()
+        except Exception as exc:
+            return exc
+        pytest.fail("the call was expected to fail")
+
+    @pytest.mark.parametrize(
+        ("port", "error"),
+        [("no-such-service", socket.gaierror), (object(), OSError)],
+        ids=["gaierror", "OSError"],
+    )
+    def test_an_error_of_the_resolver_has_no_frame_of_its_own(self, port, error):
+        tethered.activate(allow=["localhost"])  # the test suite's guard refuses the lookup
+        exc = self._error_of(lambda: _socket.getaddrinfo("localhost", port, 0, 0, 0, 0))
+        assert type(exc) is error
+        # This function's frame, the lambda's, and nothing below it.
+        assert exc.__traceback__.tb_next.tb_next is None, (
+            "an error _socket.getaddrinfo raises ends at the frame that called it" + self.ROW
+        )
+
+    def test_a_name_that_cannot_be_encoded_is_a_unicode_error(self):
+        """The one error of a lookup that comes from Python code, the codec."""
+        exc = self._error_of(lambda: _socket.getaddrinfo("x" * 64, 80, 0, 0, 0, 0))
+        assert isinstance(exc, UnicodeError), "the idna codec raises UnicodeError" + self.ROW
+
+    def test_an_error_of_an_audit_hook_has_the_hooks_frame(self):
+        def refuse(event: str, args: tuple, frame: FrameType) -> None:
+            if event == "socket.getaddrinfo":
+                raise TimeoutError
+
+        with _audit(refuse):
+            exc = self._error_of(lambda: _socket.getaddrinfo("localhost", 80, 0, 0, 0, 0))
+        assert type(exc) is TimeoutError
+        assert exc.__traceback__.tb_next.tb_next is not None, (
+            "an error raised in Python code shows the frame it was raised in" + self.ROW
+        )
+
+    def test_a_signal_handler_is_called_with_the_frame_above_its_own(self):
+        """How ``_reraise_if_from_a_signal`` tells what a handler raised from any other error."""
+        done = subprocess.run(
+            [sys.executable, "-c", _HANDED_THE_FRAME],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        assert done.stdout.split() == ["True"] * (3 if hasattr(signal, "setitimer") else 1), (
+            "a handler gets the number of the signal, a plain int, and the interrupted frame, "
+            "which is the one above the handler's in the traceback" + _row("a handler's exception")
+        )
+
+    def test_an_error_of_a_signal_handler_has_the_handlers_frame(self):
+        done = subprocess.run(
+            [sys.executable, "-c", _RAISED_BY_A_HANDLER],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        assert done.stdout.strip() == "True", (
+            "what a handler raises while C code runs shows the handler's frame" + self.ROW
         )
 
 
@@ -472,6 +660,61 @@ class TestFileAndEnvironmentEvents:
 # ── Frames, code objects and private names ─────────────────────────────
 
 
+class TestLogHandlers:
+    """How ``_handles_own_record`` knows a thread that is at work on a record."""
+
+    ROW = _row("the handler at work on a record")
+
+    def test_handle_is_the_code_that_is_looked_for(self):
+        code = logging.Handler.handle.__code__
+        assert _core._HANDLER_HANDLE_CODE is code, "tethered takes it at import" + self.ROW
+        own = [
+            cls.__name__
+            for module in (logging, logging.handlers)
+            for cls in vars(module).values()
+            if inspect.isclass(cls)
+            and issubclass(cls, logging.Handler)
+            and cls.handle.__code__ is not code
+        ]
+        assert own == ["NullHandler"], "no handler that connects has one of its own" + self.ROW
+
+    @pytest.mark.parametrize("way", ["logger", "QueueListener", "MemoryHandler"])
+    @pytest.mark.parametrize("filtered", [False, True], ids=["plain", "filtered"])
+    def test_a_handler_works_below_handle_with_the_record_in_its_frame(self, way, filtered):
+        found = []
+
+        class Looking(logging.Handler):
+            def emit(self, record):
+                frame = sys._getframe()
+                while frame is not None:
+                    if frame.f_code is logging.Handler.handle.__code__:
+                        found.append((frame.f_locals.get("record"), record))
+                        break
+                    frame = frame.f_back
+
+        handler = Looking()
+        if filtered:  # (from Python 3.12 the record it returns takes the place of the other)
+            handler.addFilter(lambda record: logging.makeLogRecord(vars(record)))
+        record = logging.LogRecord("tethered", logging.ERROR, __file__, 1, "text", (), None)
+        if way == "logger":
+            logger = logging.Logger("tethered")
+            logger.addHandler(handler)
+            logger.handle(record)
+        elif way == "QueueListener":
+            records: queue.Queue = queue.Queue()
+            records.put(record)
+            listener = logging.handlers.QueueListener(records, handler)
+            listener.start()
+            listener.stop()  # (waits until the queue is empty)
+        else:
+            buffer = logging.handlers.MemoryHandler(10, target=handler)
+            buffer.handle(record)
+            buffer.close()
+        ((held, emitted),) = found
+        assert held is emitted, "Handler.handle() keeps the record in `record`" + self.ROW
+        assert held.name == "tethered"
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="multiprocessing's Windows spawner")
 class TestWindowsSpawner:
     """``multiprocessing.popen_spawn_win32``: the environment of a worker, inside a venv."""
@@ -569,6 +812,26 @@ class TestSocketpairFallback:
         )
 
 
+@pytest.mark.parametrize("new", [threading.RLock, threading._PyRLock])
+def test_a_reentrant_lock_says_whether_the_calling_thread_holds_it(new):
+    """``_holding`` and ``_let_go`` go by it, with the C type and with the Python one.
+
+    ``threading.RLock()`` is the Python one where gevent or eventlet has
+    patched the module before tethered is imported.
+    """
+    row = _row("taking a lock")
+    lock = new()
+    elsewhere: list[bool] = []
+    assert not lock._is_owned(), "RLock._is_owned() is false for a free lock" + row
+    with lock, lock:
+        assert lock._is_owned(), "RLock._is_owned() says the calling thread holds it" + row
+        thread = threading.Thread(target=lambda: elsewhere.append(lock._is_owned()))
+        thread.start()
+        thread.join(30)
+        assert elsewhere == [False], "and is false in any other thread" + row
+    assert not lock._is_owned(), "RLock._is_owned() is false once it is released" + row
+
+
 @pytest.mark.skipif(not hasattr(os, "register_at_fork"), reason="no fork here")
 def test_lock_types_can_be_reset_after_a_fork():
     """``_reinit_locks_after_fork`` resets tethered's locks with their private methods."""
@@ -605,28 +868,60 @@ def test_the_fork_server_keeps_its_pid_where_tethered_reads_it():
     )
 
 
-def test_the_platform_module_keeps_what_it_learns_about_the_machine():
-    """``_warm_platform_cache`` asks ``platform.platform()`` once, before a "block" policy."""
-    row = _row("the platform module's answer")
-    script = (
-        "import json, platform, sys\n"
-        "launched = []\n"
-        "sys.addaudithook(lambda event, args: event == 'subprocess.Popen' and launched.append(1))\n"
-        "platform.platform()\n"
-        "first = len(launched)\n"
-        "platform.platform(), platform.processor(), tuple(platform.uname())\n"
-        "platform.system(), platform.machine(), platform.node(), platform.release()\n"
-        "print(json.dumps([first, len(launched) - first]))\n"
+def _platform_launches(*setup: str) -> tuple[list[str], list[str]]:
+    """What a fresh process launches at ``platform.platform()``, and at the calls after it."""
+    script = "\n".join(
+        (
+            "import json, platform, sys",
+            "launched = []",
+            "def watch(event, args):",
+            "    if event == 'subprocess.Popen':",
+            "        launched.append(args[1] if type(args[1]) is str else ' '.join(args[1]))",
+            "sys.addaudithook(watch)",
+            *setup,
+            "platform.platform()",
+            "first = len(launched)",
+            "platform.platform(), platform.processor(), tuple(platform.uname())",
+            "platform.system(), platform.machine(), platform.node(), platform.release()",
+            "print(json.dumps([launched[:first], launched[first:]]))",
+        )
     )
     # -S: nothing of site-packages (tethered.pth, coverage) asks it first.
     result = subprocess.run(  # nosec B603
         [sys.executable, "-S", "-c", script], capture_output=True, text=True, timeout=60, check=True
     )
     first, later = json.loads(result.stdout)
-    assert (first > 0) is _core._PLATFORM_RUNS_A_PROGRAM, (
-        "the first call runs a program where _PLATFORM_RUNS_A_PROGRAM says so, and only there" + row
+    return first, later
+
+
+def test_the_platform_module_keeps_what_it_learns_about_the_machine():
+    """``_warm_platform_cache`` asks ``platform.platform()`` once, before a "block" policy."""
+    row = _row("the platform module's answer")
+    first, later = _platform_launches()
+    if sys.platform == "win32":
+        # From Python 3.12 nothing, as long as WMI answers; it need not.
+        assert all("ver" in line for line in first), "it runs cmd's ver or nothing" + row
+    else:
+        assert any("uname" in line for line in first), "the first call runs uname -p" + row
+    assert later == [], "the calls that share its answer run nothing afterwards" + row
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32" or sys.version_info < (3, 12),
+    reason="the platform module asks WMI on Windows, from Python 3.12",
+)
+def test_the_platform_module_runs_ver_when_wmi_does_not_answer():
+    """Why ``_warm_platform_cache`` asks on Windows too: a query that fails ends in a launch."""
+    row = _row("the platform module's answer")
+    first, later = _platform_launches(
+        "import types",
+        "def no_answer(query):",
+        "    raise OSError('timed out')",
+        "platform._wmi = types.SimpleNamespace(exec_query=no_answer)",
     )
-    assert later == 0, "the calls that share its answer run nothing afterwards" + row
+    assert first, "a query that fails makes it run a program" + row
+    assert all("ver" in line for line in first), "that program is cmd's ver" + row
+    assert later == [], "the calls that share its answer run nothing afterwards" + row
 
 
 @pytest.mark.skipif(
@@ -714,6 +1009,25 @@ class TestInterpreters:
             )
         finally:
             _interps.destroy(second)
+
+    def test_the_newest_interpreter_is_the_head_of_the_list(self):
+        """The guardian reads its ID, and no other interpreter's, as the highest there is."""
+        head = ctypes.pythonapi.PyInterpreterState_Head
+        head.restype, head.argtypes = ctypes.c_void_p, []
+        get_id = ctypes.pythonapi.PyInterpreterState_GetID
+        get_id.restype, get_id.argtypes = ctypes.c_int64, [ctypes.c_void_p]
+        first, second, third = (self._create() for _ in range(3))
+        ids = [int(interp) for interp in (first, second, third)]
+        found = [get_id(head())]
+        _interps.destroy(second)  # not the head
+        found.append(get_id(head()))
+        _interps.destroy(third)  # the head: the newest of those left takes its place
+        found.append(get_id(head()))
+        _interps.destroy(first)
+        assert found == [ids[2], ids[2], ids[0]], (
+            "PyInterpreterState_Head() is the interpreter created last"
+            + _row("interpreter IDs and hooks")
+        )
 
 
 # ── The command line of a child ────────────────────────────────────────

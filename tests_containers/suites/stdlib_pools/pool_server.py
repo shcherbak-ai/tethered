@@ -111,6 +111,45 @@ def _exit(signum: int, frame: object) -> None:
     raise SystemExit(0)
 
 
+def _hold_sigterm() -> None:
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+
+
+def _release_sigterm() -> None:
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+
+
+def _take_sigterm_in_a_worker() -> None:
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    _release_sigterm()
+
+
+def end_on_sigterm() -> None:
+    """Have SIGTERM end this process through ``main()``'s ``finally``, and a forked worker at once.
+
+    ``Pool.terminate()`` sends each worker one SIGTERM and then waits for it
+    without a limit.  With the fork method, a worker that replaces another is a
+    copy of this process, its handler included.  While such a child is still
+    inside ``os.fork()``, a signal for a handler written in Python is lost:
+    CPython clears the note its C handler made (``_PySignal_AfterFork``), or
+    calls the handler in the middle of an at-fork handler, where an exception
+    is ignored.  A pool that is terminated while it replaces a worker would then
+    wait for ever, with or without tethered.  So SIGTERM is blocked over a fork,
+    which makes the kernel keep it, and a worker takes it with its default
+    action, as spawned and forkserver workers do.
+
+    Call this after ``activate()``.  In the child, at-fork handlers run in the
+    order they were registered: SIGTERM ends a worker only once tethered's has
+    returned, so a worker that hangs in it still fails the harness's stop check.
+    """
+    signal.signal(signal.SIGTERM, _exit)
+    os.register_at_fork(
+        before=_hold_sigterm,
+        after_in_parent=_release_sigterm,
+        after_in_child=_take_sigterm_in_a_worker,
+    )
+
+
 def main(argv: list[str]) -> None:
     """Activate, create the pool (in the order ``TETH_WHERE`` says) and serve."""
     kind, method = argv
@@ -120,7 +159,7 @@ def main(argv: list[str]) -> None:
     if WHERE == "after_warmup":
         pool.warm_up()
         probe_common.activate_from_env()
-    signal.signal(signal.SIGTERM, _exit)
+    end_on_sigterm()
     try:
         taskprobe.serve(pool.submit)
     finally:

@@ -386,6 +386,8 @@ class TestSubprocessBlockedFromItsMessage:
         ("event", "description"),
         [
             ("subprocess.Popen", "subprocess.Popen(curl)"),
+            ("os.system", "os.system(curl)"),
+            # As it was described up to 1.1.1: a stored message can still be read.
             ("os.system", "os.system('curl https://example.test (again)')"),
             ("os.exec", "os.exec*(/bin/sh)"),
             ("os.posix_spawn", "os.posix_spawn(/bin/sh)"),

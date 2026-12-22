@@ -84,10 +84,7 @@ REFUSED = [
 ]
 
 #: tethered's warning about a launch it cannot vouch for; the group is the path that was tried.
-#: A path that os.execvp joined itself is bytes and is printed as b'...'.
-LAUNCH_WARNING = re.compile(
-    r"tethered: external subprocess launch detected: os\.exec\*\((?:b')?([^)']+)'?\)"
-)
+LAUNCH_WARNING = re.compile(r"tethered: external subprocess launch detected: os\.exec\*\(([^)]+)\)")
 EXEC_COMPLETED = "carried out with the locked policy added"
 HUB_TRACEBACK = "failed with EgressBlocked"
 
@@ -456,7 +453,7 @@ class TestLaunchesUnderBlock:
     ) -> None:
         assert_refused(launch(blocking, "tool", stderr="inherit"), SUBPROCESS_BLOCKED)
         first = re.escape(tried("bash")[0])
-        blocking.wait_log(rf"blocked external subprocess launch: os\.exec\*\(b?'?{first}")
+        blocking.wait_log(rf"blocked external subprocess launch: os\.exec\*\({first}")
         assert arrivals() == {}
 
 

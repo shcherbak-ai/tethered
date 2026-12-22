@@ -99,6 +99,28 @@ def test_pyproject_names_the_package_version() -> None:
     assert pyproject["tool"]["commitizen"]["version"] == tethered.__version__
 
 
+def test_a_bump_rewrites_only_the_lines_that_name_the_package_version() -> None:
+    # ``cz bump`` replaces the old version in every line that the pattern of a
+    # ``version_files`` entry matches.  A pattern that matches another line as
+    # well does no harm until that line holds the same digits: with the
+    # pattern ``version``, the bump after 1.2.0 would have turned
+    # ``cff-version: 1.2.0``, the version of the citation format, into 1.2.1.
+    with (ROOT / "pyproject.toml").open("rb") as file:
+        entries = tomllib.load(file)["tool"]["commitizen"]["version_files"]
+    for entry in entries:
+        name, _, pattern = entry.partition(":")
+        path = ROOT / name
+        if not path.is_file():  # zensical.toml is not part of every source copy
+            continue
+        matched = [
+            line
+            for line in path.read_text(encoding="utf-8").splitlines()
+            if re.search(pattern, line)
+        ]
+        assert matched, entry
+        assert all(tethered.__version__ in line for line in matched), (entry, matched)
+
+
 # ── The notes of the GitHub release ──────────────────────────────────
 
 

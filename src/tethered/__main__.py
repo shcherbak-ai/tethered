@@ -1,16 +1,38 @@
 """The command line of tethered: ``python -m tethered check``.
 
 One command, ``check``: the preflight check of ``_check.py``.  It reports and
-changes nothing, so its exit status is 0 whatever it finds; a usage error is
+changes nothing, so its exit status is 0 whatever it finds, also when whoever
+read its output has stopped reading (``... | head``); a usage error is
 argparse's 2.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
+import errno
+import os
 import sys
 
 from tethered import _check
+
+# What a write to a pipe gives once its reader has gone: EPIPE, and on Windows
+# EINVAL.
+_READER_GONE = (errno.EPIPE, errno.EINVAL)
+
+
+def _discard_stdout() -> None:
+    """Point the descriptor of standard output at the null device."""
+    # Python flushes sys.stdout once more when it exits.  With the reader gone
+    # that flush fails too, and the process would end with a message and the
+    # status 120.  This is what the Python documentation advises for a closed
+    # pipe.  A standard output without a descriptor has nothing to flush to.
+    with contextlib.suppress(OSError, ValueError):
+        null = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(null, sys.stdout.fileno())
+        finally:
+            os.close(null)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -32,7 +54,13 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.parse_args(argv)
-    _check.run(sys.stdout)
+    try:
+        _check.run(sys.stdout)
+        sys.stdout.flush()
+    except OSError as exc:
+        if exc.errno not in _READER_GONE:
+            raise
+        _discard_stdout()
     return 0
 
 

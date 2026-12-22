@@ -13,8 +13,10 @@ import platform
 import shutil
 import subprocess
 import sys
+import textwrap
 import threading
 import time
+import types
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import ClassVar
@@ -402,10 +404,139 @@ class TestSubprocessPolicyDirect:
             "subprocess.Popen(tethered-test-no-such-tool)"
         ) in messages
 
-    def test_describe_subprocess_launch_os_system(self):
-        """_describe_subprocess_launch formats os.system events correctly."""
-        desc = _describe_subprocess_launch("os.system", ("echo hello",))
-        assert "os.system" in desc
+    @pytest.mark.parametrize("as_bytes", [False, True], ids=["str", "bytes"])
+    @pytest.mark.parametrize(
+        ("command", "program"),
+        [
+            ("echo hello", "echo"),
+            ("curl -u user:hunter2 https://host.test/", "curl"),
+            ("  /usr/bin/mysql --password=hunter2", "/usr/bin/mysql"),
+            ("true;echo hunter2", "true"),
+            ("cat<hunter2", "cat"),
+            ("true&&echo hunter2", "true"),
+            ("sleep 1&", "sleep"),
+            ("(cd /srv; ./run hunter2)", "(cd"),
+            # The variables in front of a program are arguments too.
+            ("PGPASSWORD=hunter2 psql -c 'select 1'", "psql"),
+            ("A=1 B='hunter2 x' C=\"hunter2 y\" D=a'b c'd run --x", "run"),
+            ("PATH+=:/hunter2 run", "run"),
+            ("PGPASSWORD=hunter2", "<unknown>"),
+            ("TOKEN=$(cat hunter2) run", "<unknown>"),
+            ("TOKEN=`cat hunter2` run", "<unknown>"),
+            ('TOKEN="hunter2 $HOME" run', "<unknown>"),
+            ("TOKEN=hun\\ ter2 run", "<unknown>"),
+            ("TOKEN='hunter2 run", "<unknown>"),
+            # A quoted program, and cmd.exe's quotes around a whole line.
+            ('"/opt/my tools/run" hunter2', "/opt/my tools/run"),
+            ("'/opt/my tools/run' hunter2", "/opt/my tools/run"),
+            ('""C:\\Program Files\\x.exe" "hunter2""', "C:\\Program Files\\x.exe"),
+            ('"curl -u hunter2 host.test"', "curl ..."),
+            ('"curl -u hunter2', "curl ..."),
+            ('"run"', "run"),
+            ("", "<unknown>"),
+            ("   ", "<unknown>"),
+            ("x" * 5000 + " hunter2", "x" * 260 + "..."),
+            ("run\nhunter2", "run"),
+            ("r\x1b[31mun hunter2", "r\\x1b[31mun"),
+        ],
+    )
+    def test_describe_subprocess_launch_os_system(self, command, program, as_bytes):
+        """The command is a line for the shell, ``bytes`` on POSIX: only its program is named."""
+        arg = os.fsencode(command) if as_bytes else command
+        desc = _describe_subprocess_launch("os.system", (arg,))
+        assert desc == f"os.system({program})"
+        assert "hunter2" not in desc
+
+    @pytest.mark.parametrize("args", [(), (None,), (3,)])
+    def test_describe_subprocess_launch_os_system_without_a_command(self, args):
+        assert _describe_subprocess_launch("os.system", args) == "os.system(<unknown>)"
+
+    @pytest.mark.parametrize("policy", ["warn", "block"])
+    def test_an_os_system_command_line_is_not_quoted_anywhere(self, policy, caplog):
+        """Neither the log line nor the exception holds the arguments, which can be credentials."""
+        tethered.activate(allow=[], external_subprocess_policy=policy)
+        command = "echo user:hunter2"
+        with caplog.at_level(logging.DEBUG, logger="tethered"):
+            if policy == "block":
+                with pytest.raises(tethered.SubprocessBlocked) as refused:
+                    os.system(command)  # nosec B605
+                assert refused.value.description == "os.system(echo)"
+                assert "hunter2" not in str(refused.value)
+            else:
+                assert os.system(command) == 0  # nosec B605
+        assert "external subprocess launch" in caplog.text
+        assert "os.system(echo)" in caplog.text
+        assert "hunter2" not in caplog.text
+
+    @pytest.mark.parametrize(
+        ("event", "args"),
+        [
+            ("subprocess.Popen", ("curl -u hunter2 host.test", ["curl -u hunter2 host.test"])),
+            ("subprocess.Popen", (b"curl -u hunter2", (b"curl -u hunter2",), None, None)),
+            ("os.exec", ("curl -u hunter2", ["curl -u hunter2"], None)),
+            ("os.posix_spawn", ("curl -u hunter2", ["curl -u hunter2"], None)),
+            ("os.spawn", (0, "curl -u hunter2", ["curl -u hunter2"], None)),
+        ],
+    )
+    def test_a_command_line_in_the_place_of_the_program(self, event, args):
+        """``Popen("curl -u ...")`` without a shell: on POSIX the event gives it all as the program.
+
+        The launch fails there (no such file), but only after it was judged.
+        """
+        desc = _describe_subprocess_launch(event, args)
+        assert desc.partition("(")[2] == "curl ...)"
+
+    @pytest.mark.parametrize(
+        ("event", "args"),
+        [
+            ("subprocess.Popen", ("/opt/my tools/run", ["/opt/my tools/run", "-x"], None, None)),
+            ("subprocess.Popen", (Path("/opt/my tools/run"), ["run", "-x"], None, None)),
+            ("os.exec", (b"/opt/my tools/run", ["run", "-x"], None)),
+            ("os.spawn", (0, "/opt/my tools/run", ("run", "-x"), None)),
+        ],
+    )
+    def test_a_program_with_a_space_in_its_path(self, event, args):
+        program = os.fsdecode(args[1] if event == "os.spawn" else args[0])
+        assert _describe_subprocess_launch(event, args).partition("(")[2] == f"{program})"
+
+    @pytest.mark.parametrize(
+        ("target", "shown"),
+        [
+            ("https://user:hunter2@host.test/a?token=hunter2#x", "https://host.test ..."),
+            ("https://host.test?token=hunter2", "https://host.test ..."),
+            ("HTTPS://host.test:8443\\hunter2", "HTTPS://host.test:8443 ..."),
+            ("https://host.test", "https://host.test"),
+            ("mailto:someone@host.test?body=hunter2", "mailto: ..."),
+            ("C:\\docs\\my report.pdf", "C:\\docs\\my report.pdf"),
+            ("report.pdf", "report.pdf"),
+            ("", "<unknown>"),
+        ],
+    )
+    def test_describe_subprocess_launch_os_startfile_leaves_a_url_out(self, target, shown):
+        """``webbrowser.open()`` ends here on Windows, and a URL can carry credentials."""
+        desc = _describe_subprocess_launch("os.startfile", (target, "open"))
+        assert desc == f"os.startfile({shown})"
+
+    @pytest.mark.parametrize(
+        ("event", "args"),
+        [
+            ("subprocess.Popen", ("/opt/my tools/run", ["run", "-x"], None, None)),
+            ("subprocess.Popen", ("curl -u hunter2", ["curl -u hunter2"], None, None)),
+            ("os.system", ("PGPASSWORD=hunter2 psql",)),
+            ("os.system", ("(cd /srv; ./run)",)),
+            ("os.system", ("",)),
+            ("os.exec", ("/bin/ls", ["ls"], None)),
+            ("os.posix_spawn", ("/bin/ls", ["ls"], None)),
+            ("os.spawn", (0, "/bin/ls", ["ls"], None)),
+            ("os.startfile", ("https://host.test/x", "open")),
+        ],
+    )
+    def test_a_description_is_read_back_out_of_the_message(self, event, args):
+        """``cls(*exc.args)`` finds the event and the description again."""
+        desc = _describe_subprocess_launch(event, args)
+        refused = tethered.SubprocessBlocked(event, desc)
+        again = tethered.SubprocessBlocked(*refused.args)
+        assert (again.event, again.description) == (event, desc)
 
     def test_describe_subprocess_launch_unknown(self):
         """_describe_subprocess_launch handles unknown events gracefully."""
@@ -1135,7 +1266,6 @@ class TestLockedPayloadIntegrity:
             external_subprocess_policy=external_subprocess_policy,
             locked=True,
             _serialized_payload=self._CANONICAL,
-            _global_payload_dict=self._GLOBAL_DICT,
         )
 
     def _set_canonical_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2882,7 +3012,6 @@ class TestFrameMutationHelpers:
         """Explicit env dict: existing keys preserved, policy var overwritten."""
         cfg = _Config(
             policy=AllowPolicy(["api.example.com"]),
-            _global_payload_dict={"allow": ["api.example.com"], "log_only": False},
         )
         env_arg = {"PATH": "/usr/bin", _CHILD_POLICY_ENV: "old-value"}
         new_env = _build_per_launch_env(
@@ -2901,7 +3030,6 @@ class TestFrameMutationHelpers:
         monkeypatch.setenv("TETHERED_TEST_VAR", "preserved")
         cfg = _Config(
             policy=AllowPolicy([]),
-            _global_payload_dict={"allow": [], "log_only": False},
         )
         new_env = _build_per_launch_env("subprocess.Popen", ("/bin/sh", [], None, None), (), cfg)
         assert new_env["TETHERED_TEST_VAR"] == "preserved"
@@ -2911,7 +3039,6 @@ class TestFrameMutationHelpers:
         """The injected payload's 'scopes' field reflects the active scope chain."""
         cfg = _Config(
             policy=AllowPolicy([]),
-            _global_payload_dict={"allow": [], "log_only": False},
         )
         scope_cfg = _ScopeConfig(
             policy=AllowPolicy(["api.allowed.com"]),
@@ -3733,7 +3860,6 @@ class TestScopeSubprocessPerformance:
         """
         cfg = _Config(
             policy=AllowPolicy(["*.example.com"]),
-            _global_payload_dict={"allow": ["*.example.com"], "log_only": False},
         )
         scope_cfg = _ScopeConfig(
             policy=AllowPolicy(["api.example.com"]),
@@ -3971,7 +4097,7 @@ class TestTypeExactPayloadComparison:
     Dict equality treats ``0`` as ``False``, so a payload the child's
     ``activate()`` rejects used to pass the locked-mode check — and the child
     then ran with no policy.  The canonical side comes from the immutable
-    ``_serialized_payload``, never from the mutable ``_global_payload_dict``.
+    ``_serialized_payload``.
     """
 
     _GLOBAL: ClassVar[dict[str, object]] = {
@@ -3984,13 +4110,12 @@ class TestTypeExactPayloadComparison:
     }
     _CANONICAL = json.dumps({"global": _GLOBAL, "scopes": []})
 
-    def _cfg(self, **fields: object) -> _Config:
+    def _cfg(self) -> _Config:
         return _Config(
             policy=AllowPolicy(["*.example.com"]),
             external_subprocess_policy="allow",
             locked=True,
             _serialized_payload=self._CANONICAL,
-            **fields,
         )
 
     def _payload(self, **overrides: object) -> str:
@@ -4046,12 +4171,13 @@ class TestTypeExactPayloadComparison:
         with pytest.raises(tethered.SubprocessBlocked, match=r"substitution attempt"):
             _handle_subprocess(self._cfg(), "subprocess.Popen", ("/bin/sh", [], None, None))
 
-    def test_mutated_global_payload_dict_is_not_trusted(self, monkeypatch):
-        """Widening the mutable dict in place neither passes the check nor reaches a child."""
+    def test_a_wider_global_is_refused_and_a_scoped_launch_carries_the_canonical_one(
+        self, monkeypatch
+    ):
+        """The text of the config is what is compared with and what a child is given."""
         monkeypatch.setenv(_CHILD_POLICY_ENV, self._CANONICAL)
-        cfg = self._cfg(_global_payload_dict=json.loads(self._CANONICAL)["global"])
-        cfg._global_payload_dict["allow"].append("evil.test")
-        widened = json.dumps({"global": cfg._global_payload_dict, "scopes": []})
+        cfg = self._cfg()
+        widened = self._payload(allow=["*.example.com", "evil.test"])
         with pytest.raises(tethered.SubprocessBlocked, match=r"substitution attempt"):
             _handle_subprocess(
                 cfg, "subprocess.Popen", ("/bin/sh", [], None, {_CHILD_POLICY_ENV: widened})
@@ -4090,10 +4216,13 @@ class TestTypeExactPayloadComparison:
             )
 
 
-def _launch_cfg(*, locked: bool = False, external_subprocess_policy: str = "allow") -> _Config:
+def _launch_cfg(
+    *, locked: bool = False, external_subprocess_policy: str = "allow", log_only: bool = False
+) -> _Config:
     """A hand-built config (no ``activate()``); its canonical payload derives from the fields."""
     return _Config(
         policy=AllowPolicy(["*.example.com"]),
+        log_only=log_only,
         locked=locked,
         external_subprocess_policy=external_subprocess_policy,
     )
@@ -4420,6 +4549,35 @@ class TestNativeEnvChangeTracking:
         _core._clear_policy_from_env()
         assert _core._env_dirty is False
         assert _CHILD_POLICY_ENV not in os.environ
+
+    @pytest.mark.parametrize("write", ["propagate", "clear"])
+    def test_an_interrupted_write_leaves_the_tracking_on(self, write, monkeypatch):
+        """A signal handler that raised right after the mark for tethered's own writes was set.
+
+        The mark stayed in that context for good, and every later change made
+        there, by whoever, passed for one of tethered's own.
+        """
+
+        class Interrupted(BaseException):
+            pass
+
+        mark = _core._in_env_sync
+
+        class InterruptedOnce:
+            def set(self, value: bool) -> object:
+                monkeypatch.setattr(_core, "_in_env_sync", mark)
+                mark.set(value)
+                raise Interrupted
+
+            get = staticmethod(mark.get)
+
+        monkeypatch.setattr(_core, "_in_env_sync", InterruptedOnce())
+        with pytest.raises(Interrupted):
+            if write == "propagate":
+                _core._propagate_policy_to_env(_launch_cfg())
+            else:
+                _core._clear_policy_from_env()
+        assert mark.get() is False
 
     def test_real_unsetenv_and_putenv_are_seen(self):
         """The real audit events, raised by the real calls."""
@@ -5739,34 +5897,182 @@ class TestSysExecutableThatIsNotPython:
         assert not [r for r in caplog.records if "embeds Python here" in r.getMessage()]
 
 
+_WOULD_BLOCK = "tethered: would block external subprocess launch: "
+
+
+class TestLogOnlyBlock:
+    """``log_only=True`` with ``external_subprocess_policy="block"`` refuses no launch.
+
+    A log-only policy is what a deployment is watched with before anything is
+    enforced, and it used to raise ``SubprocessBlocked`` for launches all the
+    same.  It reports them now, as it reports connections, as what it would
+    block.  What a lock refuses to protect itself it refuses log-only or not.
+    """
+
+    # A Python that skips site.py inherits nothing, so it is an external
+    # launch, and one that every platform can carry out.
+    _EXTERNAL = (sys.executable, "-S", "-c", "print('ran')")
+
+    @pytest.mark.parametrize(
+        ("event", "args"),
+        [
+            ("subprocess.Popen", ("/bin/sh", ["/bin/sh"], None, None)),
+            ("os.system", ("echo hi",)),
+            ("os.posix_spawn", ("/bin/sh", ["/bin/sh"], None)),
+        ],
+    )
+    def test_the_launch_is_reported_and_goes_ahead(self, event, args, caplog):
+        cfg = _launch_cfg(external_subprocess_policy="block", log_only=True)
+        with caplog.at_level(logging.WARNING, logger="tethered"):
+            _handle_subprocess(cfg, event, args)
+        (record,) = caplog.records
+        assert record.getMessage() == _WOULD_BLOCK + _describe_subprocess_launch(event, args)
+
+    def test_a_policy_that_enforces_refuses_as_before(self, caplog):
+        cfg = _launch_cfg(external_subprocess_policy="block")
+        with (
+            caplog.at_level(logging.WARNING, logger="tethered"),
+            pytest.raises(tethered.SubprocessBlocked, match=r"os\.system\(echo\)"),
+        ):
+            _handle_subprocess(cfg, "os.system", ("echo hi",))
+        (record,) = caplog.records
+        assert record.getMessage() == (
+            "tethered: blocked external subprocess launch: os.system(echo)"
+        )
+
+    def test_a_real_launch_runs(self, caplog):
+        tethered.activate(allow=[], external_subprocess_policy="block", log_only=True)
+        with caplog.at_level(logging.WARNING, logger="tethered"):
+            done = subprocess.run(  # nosec B603
+                self._EXTERNAL, capture_output=True, text=True, timeout=30, check=True
+            )
+            assert os.system("exit 0") == 0  # nosec B605 B607
+        assert done.stdout.strip() == "ran"
+        reports = [r.getMessage() for r in caplog.records]
+        assert len(reports) == 2
+        assert all(message.startswith(_WOULD_BLOCK) for message in reports)
+
+    def test_a_python_child_agrees(self):
+        """The child inherits both settings and lets its own launches go ahead too."""
+        tethered.activate(allow=[], external_subprocess_policy="block", log_only=True)
+        code = textwrap.dedent(
+            """
+            import logging, subprocess, sys
+            logging.basicConfig(format="%(message)s", stream=sys.stdout)
+            import tethered._core as core
+            print(core._config.log_only, core._config.external_subprocess_policy, flush=True)
+            launch = [sys.executable, "-S", "-c", "print('ran')"]
+            print(subprocess.run(launch, capture_output=True, text=True).stdout.strip())
+            """
+        )
+        done = subprocess.run(  # nosec B603
+            [sys.executable, "-c", code], capture_output=True, text=True, timeout=60, check=False
+        )
+        assert done.returncode == 0, done.stderr
+        settings, report, ran = done.stdout.splitlines()
+        assert settings == "True block"
+        assert report.startswith(_WOULD_BLOCK + "subprocess.Popen(")
+        assert ran == "ran"
+
+    @pytest.mark.skipif(_core._c_guardian is None, reason="C guardian extension not available")
+    def test_a_locked_log_only_policy_does_the_same(self, caplog):
+        """The external program is still given the policy variable, as under every lock."""
+        tethered.activate(
+            allow=[],
+            external_subprocess_policy="block",
+            log_only=True,
+            locked=True,
+            lock_token=object(),
+        )
+        code = f"import os; print({_CHILD_POLICY_ENV!r} in os.environ)"
+        env = {k: v for k, v in os.environ.items() if k != _CHILD_POLICY_ENV}
+        with caplog.at_level(logging.WARNING, logger="tethered"):
+            done = subprocess.run(  # nosec B603
+                [sys.executable, "-S", "-c", code],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=True,
+            )
+        assert done.stdout.strip() == "True"
+        assert _WOULD_BLOCK in caplog.text
+
+    @pytest.mark.skipif(_core._c_guardian is None, reason="C guardian extension not available")
+    @pytest.mark.parametrize("how", ["another-value", "a-stripped-process-environment"])
+    def test_a_lock_still_refuses_what_it_protects_itself_from(self, how):
+        """Integrity is not a rule of the policy: under a lock it is refused, log-only or not."""
+        tethered.activate(
+            allow=[],
+            external_subprocess_policy="block",
+            log_only=True,
+            locked=True,
+            lock_token=object(),
+        )
+        payload = os.environ[_CHILD_POLICY_ENV]
+        env = None
+        if how == "another-value":
+            other = json.loads(payload)
+            other["global"]["allow"] = ["*"]
+            env = {**os.environ, _CHILD_POLICY_ENV: json.dumps(other)}
+        else:
+            del os.environ[_CHILD_POLICY_ENV]
+        with pytest.raises(tethered.SubprocessBlocked, match="_TETHERED_CHILD_POLICY"):
+            subprocess.run([sys.executable, "-c", "pass"], env=env, timeout=30)  # nosec B603
+
+    @pytest.mark.parametrize("event", ["os.posix_spawn", "os.spawn"])
+    def test_an_environment_that_cannot_be_completed_is_still_refused(self, monkeypatch, event):
+        cfg = _launch_cfg_in_force(
+            monkeypatch, locked=True, external_subprocess_policy="block", log_only=True
+        )
+        launch = ("/bin/sh", ["/bin/sh"], {"PATH": "/bin"})
+        args = (0, *launch) if event == "os.spawn" else launch
+        with pytest.raises(tethered.SubprocessBlocked, match="env strips _TETHERED_CHILD_POLICY"):
+            _handle_subprocess(cfg, event, args)
+
+    def test_a_lost_bootstrap_is_still_refused_under_a_lock(self, tmp_path, monkeypatch):
+        hook = tmp_path / "tethered.pth"
+        hook.write_text("")
+        monkeypatch.setattr(_core, "_pth_path_cache", _core._normalize_path(str(hook)))
+        cfg = _launch_cfg_in_force(
+            monkeypatch, locked=True, external_subprocess_policy="block", log_only=True
+        )
+        with pytest.raises(tethered.SubprocessBlocked, match="and the policy is locked"):
+            _handle_subprocess(cfg, "subprocess.Popen", _popen_args(None))
+
+
 @pytest.fixture
 def cold_platform(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The platform module as in a process that has not asked it anything yet."""
+    """The platform module as in a process that has not asked it anything yet.
+
+    On Windows from Python 3.12 the module asks WMI and runs ``cmd.exe /c
+    ver`` only when that fails, as it does with a timeout on a loaded machine.
+    Here WMI does not answer, so that it runs a program on every platform.
+    """
+
+    def no_answer(query: str) -> str:
+        raise OSError("timed out")
+
     monkeypatch.setattr(platform, "_uname_cache", None)
     monkeypatch.setattr(platform, "_platform_cache", {})
-
-
-_platform_launches_a_program = pytest.mark.skipif(
-    not _core._PLATFORM_RUNS_A_PROGRAM,
-    reason="the platform module launches nothing here (Windows, Python 3.12 and later)",
-)
+    wmi = types.SimpleNamespace(exec_query=no_answer)
+    monkeypatch.setattr(platform, "_wmi", wmi, raising=False)
 
 
 class TestPlatformAskedBeforeBlock:
     """Under ``"block"``, ``activate()`` asks ``platform.platform()`` before the policy is in place.
 
     The platform module runs a program the first time it is asked about the
-    machine (``uname -p``; ``cmd.exe /c ver`` on Windows with Python 3.11) and
-    catches only ``OSError``: refused, the launch ended the caller, and
-    ``celery worker`` did not start.  It keeps the answer, so asked first it
-    launches nothing later.
+    machine (``uname -p``; on Windows ``cmd.exe /c ver``, from Python 3.12 only
+    when WMI does not answer) and catches only ``OSError``: refused, the launch
+    ended the caller, and ``celery worker`` did not start.  It keeps the
+    answer, so asked first it launches nothing later.
     """
 
     @pytest.fixture
     def asked(self, monkeypatch: pytest.MonkeyPatch) -> list[tuple]:
-        """The calls of a stand-in for ``platform.platform()``, where it would run a program."""
+        """The calls of a stand-in for ``platform.platform()``."""
         calls: list[tuple] = []
-        monkeypatch.setattr(_core, "_PLATFORM_RUNS_A_PROGRAM", True)
         monkeypatch.setattr(platform, "platform", lambda *args: calls.append(args) or "Stand-in")
         return calls
 
@@ -5787,11 +6093,6 @@ class TestPlatformAskedBeforeBlock:
         tethered.activate(allow=[], **kwargs)
         assert asked == []
 
-    def test_nor_where_the_platform_module_launches_nothing(self, asked, monkeypatch):
-        monkeypatch.setattr(_core, "_PLATFORM_RUNS_A_PROGRAM", False)
-        tethered.activate(allow=[], external_subprocess_policy="block")
-        assert asked == []
-
     @pytest.mark.skipif(_core._c_guardian is None, reason="C guardian extension not available")
     def test_an_activate_that_is_refused_asks_nothing(self, asked):
         tethered.activate(allow=[], locked=True, lock_token=object())
@@ -5808,7 +6109,6 @@ class TestPlatformAskedBeforeBlock:
         def fails(*_args: object) -> str:
             raise error
 
-        monkeypatch.setattr(_core, "_PLATFORM_RUNS_A_PROGRAM", True)
         monkeypatch.setattr(platform, "platform", fails)
         with caplog.at_level(logging.DEBUG, logger="tethered"):
             tethered.activate(allow=[], external_subprocess_policy="block")
@@ -5816,14 +6116,17 @@ class TestPlatformAskedBeforeBlock:
         assert _core._config.external_subprocess_policy == "block"
         assert "platform.platform() was not answered before the policy" in caplog.text
 
-    @_platform_launches_a_program
     def test_afterwards_the_platform_module_launches_nothing(self, cold_platform):
+        """On Windows from Python 3.12 this is the module whose WMI query failed.
+
+        It was not asked there, because it launches nothing as long as WMI
+        answers, and a query that failed under the policy ended the caller.
+        """
         tethered.activate(allow=[], external_subprocess_policy="block")
         assert platform.platform()
         assert isinstance(platform.processor(), str)
         assert len(tuple(platform.uname())) == 6
 
-    @_platform_launches_a_program
     def test_a_policy_already_in_place_judges_the_launch(self, cold_platform, caplog):
         # The cache was emptied under a "block" policy: the next activate()
         # asks under that policy, which refuses the launch, as it refuses
@@ -5838,6 +6141,13 @@ class TestPlatformAskedBeforeBlock:
         assert _core._config.policy.is_allowed("api.example.com")
         with pytest.raises(tethered.SubprocessBlocked):
             platform.platform()
+
+    def test_a_log_only_policy_lets_the_module_launch_its_program(self, cold_platform, caplog):
+        """It is not asked before a log-only policy, which refuses nothing."""
+        tethered.activate(allow=[], external_subprocess_policy="block", log_only=True)
+        with caplog.at_level(logging.WARNING, logger="tethered"):
+            assert platform.platform()
+        assert "tethered: would block external subprocess launch: subprocess.Popen(" in caplog.text
 
 
 def _ldconfig_args(**changes: object) -> tuple:

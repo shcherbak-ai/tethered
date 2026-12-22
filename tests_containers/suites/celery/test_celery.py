@@ -342,8 +342,8 @@ class TestPools:
             # the forked child, once per PATH directory, and the warning is written to
             # that child's stderr, which is the pipe the task reads.  The worker's log
             # has it only where Celery logs the result of the task.
-            assert "external subprocess launch detected: os.exec*(b'" in report["stderr"]
-            assert "/bash')" in report["stderr"]
+            assert "external subprocess launch detected: os.exec*(/" in report["stderr"]
+            assert "/bash)" in report["stderr"]
         else:
             stack.worker.wait_log(
                 r"WARNING/\S+\] tethered: external subprocess launch detected: "
@@ -356,6 +356,26 @@ class TestPools:
 
 def prefork(*options: str, **kwargs: Any) -> Stack:
     return start_stack("--pool", "prefork", *options, **kwargs)
+
+
+class TestSoftTimeLimit:
+    def test_one_that_expires_in_an_on_blocked_callback_ends_the_task(self) -> None:
+        # Celery's handler for the signal raises SoftTimeLimitExceeded, an Exception,
+        # in whatever the task is doing.  tethered passes over what a callback
+        # raises, and took it for that: the task got EgressBlocked in its place.
+        stack = prefork("--concurrency", "1", activate="plain")
+        answer = stack.probe(
+            "connect", ALLOWED_NAME, ALLOWED_PORT, uncaught=1, task="probe_with_a_slow_callback"
+        )
+        task = answer["task"]
+        assert task["celery_state"] == "FAILURE", task
+        assert task["exception"].endswith(".SoftTimeLimitExceeded"), task
+        assert "in soft_timeout_sighandler" in task["traceback"], task
+        assert arrivals() == {}
+        # And the pool process goes on without the scope of that task.
+        report = stack.probe("connect", ALLOWED_NAME, ALLOWED_PORT)
+        assert report["outcome"] == "reached", report
+        assert arrivals() == {AT_ALLOWED: 1}
 
 
 class TestLaterPoolProcesses:

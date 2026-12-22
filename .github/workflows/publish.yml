@@ -11,9 +11,14 @@ on:
     workflows: [CI]
     types: [completed]
 
+# A tag push and a push to main at the same commit give two CI runs, and so
+# two runs of this workflow.  They run one after the other, never one
+# cancelling the other: a run cancelled while it uploads would leave some of
+# its files on PyPI, and the other run would add the rest from a second
+# build.  This way every file of a release comes from one run.
 concurrency:
   group: publish-${{ github.event.workflow_run.head_sha }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -218,9 +223,9 @@ jobs:
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3
         with:
           # A tag push and a push to main at the same commit give two CI
-          # runs, and so two runs of this workflow.  The concurrency group
-          # cancels one of them; where that one had uploaded files by then,
-          # the other would fail on them without this.
+          # runs, and so two runs of this workflow, one after the other (see
+          # the concurrency group).  The second finds the files the first
+          # uploaded and would fail on them without this.
           skip-existing: true
 
   # The GitHub release of the tag, named after it, with the notes that the

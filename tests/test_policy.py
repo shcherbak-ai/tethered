@@ -711,7 +711,7 @@ class TestAllowPolicyWildcardWarnings:
 @pytest.fixture
 def address_wildcard_warnings(monkeypatch, caplog):
     """Start with no rule warned about yet; return the address-shaped warnings logged."""
-    monkeypatch.setattr(_policy, "_ADDRESS_WILDCARD_WARNED", set())
+    monkeypatch.setattr(_policy, "_WARNED_RULES", set())
     caplog.set_level(logging.WARNING, logger="tethered")
 
     def warnings() -> list[str]:
@@ -769,10 +769,177 @@ class TestAddressShapedWildcard:
         assert len(address_wildcard_warnings()) == 2
 
     def test_warned_set_is_bounded(self, monkeypatch, address_wildcard_warnings):
-        monkeypatch.setattr(_policy, "_ADDRESS_WILDCARD_WARNED_MAX", 2)
+        monkeypatch.setattr(_policy, "_WARNED_RULES_MAX", 2)
         AllowPolicy(["10.*", "11.*", "12.*", "13.*"])
         assert len(address_wildcard_warnings()) == 2
-        assert {"10.*", "11.*"} == _policy._ADDRESS_WILDCARD_WARNED
+        assert {("10.*", None), ("11.*", None)} == _policy._WARNED_RULES
+
+    @pytest.mark.parametrize(
+        ("spellings", "reported"),
+        [
+            (["10.*:443", " 10.* :443 ", "10.*.:443"], "'10.*:443'"),
+            (["API.example.com/v1", "api.example.com/v1", "api.example.com/v1."], "'API.exam"),
+        ],
+    )
+    def test_a_rule_is_the_same_in_every_spelling(self, spellings, reported, caplog, monkeypatch):
+        """A child process gets the rules of its parent as they are stored, not as written."""
+        monkeypatch.setattr(_policy, "_WARNED_RULES", set())
+        for rule in spellings:
+            AllowPolicy([rule])
+        (record,) = caplog.records
+        assert f"allow rule {reported}" in record.getMessage()
+
+    def test_an_inherited_rule_is_noted_and_not_reported(self, address_wildcard_warnings):
+        """See ``_autoactivate``: whoever wrote the rule has been told where it was written."""
+        token = _policy._inheriting.set(True)
+        try:
+            AllowPolicy(["10.*", "11.*:443"])
+        finally:
+            _policy._inheriting.reset(token)
+        AllowPolicy(["10.*", " 11.* :443"])
+        assert address_wildcard_warnings() == []
+        AllowPolicy(["10.*", "11.*"])
+        (message,) = address_wildcard_warnings()
+        assert "'11.*'" in message
+
+
+class TestWhitespaceBeforeThePort:
+    """``HOST :PORT`` is the rule ``HOST:PORT``: it used to match nothing."""
+
+    @pytest.mark.parametrize(
+        ("written", "meant"),
+        [
+            ("api.example.com :443", "api.example.com:443"),
+            ("api.example.com\t :443", "api.example.com:443"),
+            ("api.example.com. :443", "api.example.com:443"),
+            ("*.example.com :443", "*.example.com:443"),
+            ("10.0.0.1 :443", "10.0.0.1:443"),
+            ("10.0.0.0/8 :443", "10.0.0.0/8:443"),
+            ("[::1] :443", "[::1]:443"),
+            ("[2001:db8::1]\t :443", "[2001:db8::1]:443"),
+            ("[2001:db8::]/32 :443", "[2001:db8::]/32:443"),
+            ("[10.0.0.1] :443", "10.0.0.1:443"),
+            ("[ab].example.com :443", "[ab].example.com:443"),
+        ],
+    )
+    def test_same_rule_as_without_it(self, written, meant, never_matches_warnings):
+        assert AllowPolicy([written])._parsed_rules == AllowPolicy([meant])._parsed_rules
+        assert never_matches_warnings() == []
+
+    def test_it_matches(self):
+        policy = AllowPolicy(["api.example.com :443", "10.0.0.1 :443"], allow_localhost=False)
+        assert policy.is_allowed("api.example.com", 443) is True
+        assert policy.is_allowed("api.example.com", 80) is False
+        assert policy.is_allowed("10.0.0.1", 443) is True
+        assert policy.is_allowed("10.0.0.1", 80) is False
+
+    def test_a_bracketed_address_keeps_its_port(self):
+        policy = AllowPolicy(["[2001:db8::1] :443"], allow_localhost=False)
+        assert policy.is_allowed("2001:db8::1", 443) is True
+        assert policy.is_allowed("2001:db8::1", 80) is False
+        assert _serialize_allow_list(policy) == ["[2001:db8::1]/128:443"]
+
+    def test_nothing_but_whitespace_is_no_host(self):
+        with pytest.raises(ValueError, match="has no host"):
+            AllowPolicy([".  :443"])
+
+    @pytest.mark.parametrize(
+        ("written", "meant"),
+        [
+            ("<broadcast>", "255.255.255.255"),
+            ("<broadcast>:9", "255.255.255.255:9"),
+            ("<Broadcast> :9", "255.255.255.255:9"),
+            ("<broadcast>.", "255.255.255.255"),
+        ],
+    )
+    def test_the_broadcast_host_is_its_address(self, written, meant, never_matches_warnings):
+        """CPython makes that address of the host, and a connection is checked as it."""
+        policy = AllowPolicy([written], allow_localhost=False)
+        assert policy._parsed_rules == AllowPolicy([meant])._parsed_rules
+        assert AllowPolicy(_serialize_allow_list(policy))._parsed_rules == policy._parsed_rules
+        assert policy.is_allowed("255.255.255.255", 9) is True
+        assert policy.is_allowed("255.255.255.254", 9) is False
+        assert never_matches_warnings() == []
+
+    def test_a_wildcard_over_that_text_stays_a_pattern(self):
+        policy = AllowPolicy(["<broad*>"], allow_localhost=False)
+        assert policy.is_allowed("255.255.255.255", 9) is False
+
+    @pytest.mark.parametrize("rule", ["[::1]: 443", "[::1] /128", "[::1] x:443", "[::1] : 443"])
+    def test_whitespace_anywhere_else_is_an_error(self, rule):
+        with pytest.raises(ValueError, match=r"invalid port|unexpected text"):
+            AllowPolicy([rule])
+
+
+@pytest.fixture
+def never_matches_warnings(monkeypatch, caplog):
+    """Start with no rule warned about yet; return the "matches nothing" warnings logged."""
+    monkeypatch.setattr(_policy, "_WARNED_RULES", set())
+    caplog.set_level(logging.WARNING, logger="tethered")
+
+    def warnings() -> list[str]:
+        return [r.getMessage() for r in caplog.records if "matches nothing" in r.getMessage()]
+
+    return warnings
+
+
+class TestRuleThatMatchesNothing:
+    """A rule with text no host name has is kept, as before, and warned about."""
+
+    @pytest.mark.parametrize(
+        ("rule", "culprit"),
+        [
+            ("api.example.com/v1", "'/'"),
+            ("api.example.com/", "'/'"),
+            ("*.example.com/v1:443", "'/'"),
+            ("10.0.0.0/33", "'/'"),
+            ("10.0.0.0/8/8:443", "'/'"),
+            ("user@api.example.com", "'@'"),
+            ("user@api.example.com:443", "'@'"),
+            ("api.example.com api.example.org", "whitespace or an invisible character"),
+            ("api .example.com", "whitespace or an invisible character"),
+            ("api\u200b.example.com", "whitespace or an invisible character"),
+        ],
+    )
+    def test_warns_and_says_why(self, rule, culprit, never_matches_warnings):
+        AllowPolicy(["other.test", rule])
+        (message,) = never_matches_warnings()
+        assert repr(rule) in message
+        assert f"no host name contains {culprit}" in message
+        assert "HOST:PORT" in message
+
+    @pytest.mark.parametrize(
+        "rule",
+        [
+            "10.0.0.0/8",
+            "10.0.0.0/8:443",
+            "[2001:db8::]/32:443",
+            "2001:db8::/32",
+            "fe80::1%eth0",
+            "api.example.com",
+            "  api.example.com  ",
+            "internal_service%env",
+            # Inside a character set these are members, next to ones that match.
+            "[!/]pi.example.com",
+            "[a @/]pi.example.com",
+            "caf\u00e9.example.com",
+        ],
+    )
+    def test_no_warning_for_other_rules(self, rule, never_matches_warnings):
+        AllowPolicy([rule])
+        assert never_matches_warnings() == []
+
+    def test_warns_once_per_rule_string(self, never_matches_warnings):
+        for _ in range(3):
+            AllowPolicy(["api.example.com/v1", "api.example.com"])
+        assert len(never_matches_warnings()) == 1
+        AllowPolicy(["api.example.com/v1", "api.example.com/v2"])
+        assert len(never_matches_warnings()) == 2
+
+    def test_the_rule_takes_nothing_from_the_others(self):
+        policy = AllowPolicy(["api.example.com/v1", "api.example.org"], allow_localhost=False)
+        assert policy.is_allowed("api.example.com") is False
+        assert policy.is_allowed("api.example.org") is True
 
 
 class TestAllowPolicyEmptyRuleRaises:
@@ -1253,8 +1420,35 @@ class TestRuleOverlap:
             (["10.0.0.0/8:443"], "10.1.0.0/16:80", "none"),
             (["192.168.0.0/16"], "10.0.0.0/8", "none"),
             (["2001:db8::/32"], "10.0.0.0/8", "none"),
-            # Another family, although every IPv4 integer lies inside ::/0.
-            (["::/0"], "10.0.0.0/8", "none"),
+            # Another family, although every IPv4 integer lies inside ::/96.
+            (["::/96"], "10.0.0.0/8", "none"),
+            (["10.0.0.0/8"], "::/96", "none"),
+            # IPv4 rules allow the IPv4-mapped forms of their addresses too: a
+            # range of those is a range of IPv4 addresses to them ...
+            (["10.0.0.0/8"], "::ffff:10.0.0.0/104", "full"),
+            (["10.0.0.0/8"], "::ffff:10.1.0.0/112", "full"),
+            (["10.0.0.0/8"], "[::ffff:10.1.0.0]/112:443", "full"),
+            (["10.0.0.0/8:443"], "[::ffff:10.1.0.0]/112:443", "full"),
+            (["10.0.0.0/8:443"], "::ffff:10.0.0.0/104", "partial"),
+            (["10.1.0.0/16"], "::ffff:10.0.0.0/104", "partial"),
+            (["10.0.0.0/8"], "::ffff:0:0/96", "partial"),
+            (["10.0.0.0/8"], "::/0", "partial"),
+            (["10.0.0.0/8:443"], "[::ffff:10.0.0.0]/104:80", "none"),
+            (["192.168.0.0/16"], "::ffff:10.0.0.0/104", "none"),
+            # ... while an IPv6 rule allows those forms and nothing else of an
+            # IPv4 rule, so the IPv4 rule is always the wider one.
+            (["::ffff:10.0.0.0/104"], "10.0.0.0/8", "partial"),
+            (["::ffff:10.0.0.0/104"], "10.1.0.0/16", "partial"),
+            (["::ffff:10.0.0.0/104"], "10.1.2.3", "partial"),
+            (["::ffff:10.0.0.0/104"], "10.1.2.3:443", "partial"),
+            (["::ffff:10.1.2.3"], "10.1.2.3", "partial"),
+            (["::ffff:10.1.2.3"], "10.0.0.0/8", "partial"),
+            (["::/0"], "10.0.0.0/8", "partial"),
+            (["[::ffff:10.0.0.0]/104:443"], "10.1.2.3:443", "partial"),
+            (["[::ffff:10.0.0.0]/104:443"], "10.1.2.3:80", "none"),
+            (["[::ffff:10.0.0.0]/104:443"], "10.0.0.0/8:80", "none"),
+            (["::ffff:10.0.0.0/104"], "192.0.2.1", "none"),
+            (["::ffff:10.0.0.0/104"], "192.168.0.0/16", "none"),
             # A single address is one destination too, however it is written.
             (["10.0.0.0/8"], "10.1.2.3", "full"),
             (["10.0.0.0/8"], "10.1.2.3:443", "full"),
@@ -1294,7 +1488,7 @@ class TestRuleOverlap:
     )
     def test_localhost_rule_follows_the_localhost_setting(self, scope_rule):
         """Localhost is allowed on every port or not at all, so never "partial"."""
-        global_allow = ["api.example.com:443"]
+        global_allow = ["10.0.0.0/8:443"]
         assert self._overlap(global_allow, scope_rule, allow_localhost=True) == "full"
         assert self._overlap(global_allow, scope_rule, allow_localhost=False) == "none"
 
@@ -1361,7 +1555,27 @@ class TestRuleOverlap:
             # Ranges away from localhost are untouched by its allowance.
             (["10.0.0.0/24"], True, "10.0.0.0/8", "partial"),
             (["10.0.0.0/24"], True, "192.168.0.0/16", "none"),
-            (["*.example.com"], True, "192.168.0.0/16", "none"),
+            # A name that is allowed on other ports only does not help an address rule.
+            (["db.example.com:5432"], False, "10.0.0.1:443", "none"),
+            (["*.example.com:5432"], False, "10.0.0.0/8:443", "none"),
+            (["db.example.com:5432", "10.0.0.0/8:443"], False, "10.0.0.1:80", "none"),
+            # Every rule has a port: other ports stay out of reach by name and by address.
+            (["db.example.com:5432", "10.0.0.0/8:443"], False, "10.0.0.1", "partial"),
+            (["db.example.com:5432", "10.0.0.0/8:443"], False, "10.0.0.0/8", "partial"),
+            (["db.example.com:5432", "10.0.0.0/24:443"], False, "10.0.0.0/8:443", "partial"),
+            (["db.example.com:5432", "10.0.0.0/8:443"], False, "db.example.com", "partial"),
+            (["*.example.com:5432", "10.0.0.0/8:443"], False, "*.example.com", "partial"),
+            # A name the global policy does not know is refused at its lookup,
+            # so no address rule can allow a connection made by that name.
+            (["10.0.0.0/8"], False, "db.example.com", "none"),
+            (["10.0.0.0/8"], False, "db.example.com:443", "none"),
+            (["10.0.0.0/8"], False, "*.example.com:443", "none"),
+            (["other.test:80", "10.0.0.0/8"], False, "db.example.com:443", "none"),
+            (["*.other.test:80", "10.0.0.0/8"], False, "*.example.com:443", "none"),
+            (["*.s3.example.com", "10.0.0.0/8"], False, "*.example.com", "partial"),
+            # The port keeps every rule that knows the name out, addresses included.
+            (["db.example.com:80", "10.0.0.0/8:80"], False, "db.example.com:443", "none"),
+            (["*.example.com:80", "10.0.0.0/8:80"], False, "*.example.com:443", "none"),
         ],
     )
     def test_what_is_certain_stays_certain(
@@ -1369,6 +1583,40 @@ class TestRuleOverlap:
     ):
         overlap = self._overlap(global_allow, scope_rule, allow_localhost=allow_localhost)
         assert overlap == expected
+
+    @pytest.mark.parametrize(
+        ("global_allow", "scope_rule"),
+        [
+            # A name of the global policy can resolve to the scope's address, and
+            # the connection is then allowed by that name.
+            (["localhost"], "127.0.0.1:8080"),
+            (["localhost:8080"], "127.0.0.1:8080"),
+            (["db.example.com:5432"], "10.0.0.1:5432"),
+            (["db.example.com:5432"], "10.0.0.1"),
+            (["db.example.com"], "10.0.0.0/8"),
+            (["*.example.com"], "192.168.0.0/16"),
+            (["*.example.com:443"], "[2001:db8::1]:443"),
+            (["db.example.com:80", "db.example.com:443"], "2001:db8::/32"),
+            (["db.example.com", "10.0.0.0/8:5432"], "10.0.0.1"),
+            (["db.example.com", "10.0.0.0/8:5432"], "10.0.0.1:443"),
+            (["*.example.com", "10.0.0.0/24"], "10.0.0.0/8"),
+            (["db.example.com:443", "10.0.0.0/24"], "10.0.0.0/8:443"),
+            # The other way round: the name can be looked up, for its own port,
+            # and an address rule allows where it leads on the scope's port.
+            (["db.example.com:80", "10.0.0.0/8:5432"], "db.example.com:5432"),
+            (["db.example.com:80", "10.0.0.0/8"], "db.example.com:5432"),
+            (["db.example.com:80", "10.0.0.0/8"], "db.example.com"),
+            (["db.example.com:80", "10.0.0.*:5432"], "db.example.com:5432"),
+            (["*.example.com:80", "10.0.0.0/8"], "db.example.com:5432"),
+            (["*.example.com:80", "10.0.0.0/8:5432"], "*.db.example.com:5432"),
+            (["*.example.com:80", "10.0.0.0/8"], "*.example.com"),
+            (["db.example.com:80", "10.0.0.0/8"], "*.example.com:5432"),
+            (["*.db.example.com:80", "10.0.0.0/8"], "*.example.com:5432"),
+        ],
+    )
+    def test_names_and_addresses_can_meet(self, global_allow, scope_rule):
+        """One layer allows a connection by the name, the other by the address it resolved to."""
+        assert self._overlap(global_allow, scope_rule) == "unknown"
 
     def test_any_port_lookup_of_an_already_normalized_host(self):
         policy = AllowPolicy(["host"], allow_localhost=False)
@@ -1614,6 +1862,85 @@ class TestScopeIdStripping:
         """IPv6 scope IDs should still be stripped correctly."""
         policy = AllowPolicy(["fe80::1"])
         assert policy.is_allowed("fe80::1%eth0") is True
+
+    @pytest.mark.parametrize(
+        ("host", "address"),
+        [
+            ("FE80::1%Eth0", "fe80::1"),
+            ("fe80::1%12", "fe80::1"),
+            ("fe80::1%eth0.100", "fe80::1"),  # a VLAN interface: a scope ID can hold a dot
+            ("fe80::1%br-0123abcd", "fe80::1"),
+            ("::1%lo", "::1"),
+            ("::ffff:192.0.2.1%2", "::ffff:192.0.2.1"),
+        ],
+    )
+    def test_scoped_address_is_judged_as_the_address(self, host, address):
+        assert _normalize_host(host) == address
+        policy = AllowPolicy([f"[{address}]:443"], allow_localhost=False)
+        assert policy.is_allowed(host, 443) is True
+        assert policy.is_allowed(host, 80) is False
+        assert AllowPolicy(["2001:db8::/32"], allow_localhost=False).is_allowed(host) is False
+
+    def test_scoped_loopback_address_is_localhost(self):
+        assert AllowPolicy([]).is_allowed("::1%lo") is True
+        assert AllowPolicy([], allow_localhost=False).is_allowed("::1%lo") is False
+
+    @pytest.mark.parametrize("rule", ["fe80::1%eth0", "[fe80::1%eth0]"])
+    def test_scope_id_in_a_rule(self, rule):
+        assert AllowPolicy([rule])._parsed_rules == AllowPolicy(["fe80::1"])._parsed_rules
+
+    # What a resolver is given for each of these is the whole text, and one that
+    # finds no address in front of the "%" can send all of it to a name server
+    # (musl does): the answer then comes from whoever serves the end of it.
+    @pytest.mark.parametrize(
+        "host",
+        [
+            "api.stripe.com%:x.evil.test",
+            "API.Stripe.com%25:x.evil.test",
+            "localhost%:x.evil.test",
+            "myhost%::1",
+            "127.0.0.1%:x.evil.test",
+            "127.0.0.1%x.evil.test",
+            "127.0.0.1%eth0",  # an IPv4 address has no scope ID
+            "::1 %x.evil.test",
+            "::1.%x.evil.test",
+            "[::1]%x.evil.test",
+            "[::1%x.evil.test]",
+            "0:0:0:0:0:0:0:0:1%x.evil.test",
+            # Whitespace in front: no address to the resolver.
+            " ::1%x.evil.test",
+            "\t::1%x.evil.test",
+            "\u3000::1%x.evil.test",
+            # The IDNA encoding turns the label into "xn--::1%-epa".
+            "::1%\u00e9.evil.test",
+            # An empty scope ID, and two: no resolver takes these for an address.
+            "::1%",
+            "::1%lo%x.evil.test",
+        ],
+    )
+    @pytest.mark.parametrize("allow_localhost", [True, False])
+    def test_text_after_a_percent_sign_is_part_of_the_host(self, host, allow_localhost):
+        """No rule for what stands in front of the "%" allows it: name, address or localhost."""
+        policy = AllowPolicy(
+            ["api.stripe.com", "localhost", "myhost", "127.0.0.0/8", "::/0", "[::1]:443"],
+            allow_localhost=allow_localhost,
+        )
+        assert policy.is_allowed(host) is False
+        assert policy.is_allowed(host, 443) is False
+        assert policy._has_any_port_rule(host) is False
+
+    @pytest.mark.parametrize(
+        "host",
+        ["localhost%:x.example.com", "127.0.0.1%x.example.com", "::1%\u00e9.example.com"],
+    )
+    def test_a_rule_for_the_whole_text_allows_it(self, host):
+        assert AllowPolicy(["*.example.com:443"], allow_localhost=False).is_allowed(host, 443)
+        assert not AllowPolicy(["*.example.com:443"], allow_localhost=False).is_allowed(host, 80)
+
+    def test_whole_text_as_an_exact_rule(self):
+        policy = AllowPolicy(["127.0.0.1%eth0"], allow_localhost=False)
+        assert policy.is_allowed("127.0.0.1%eth0") is True
+        assert policy.is_allowed("127.0.0.1") is False
 
 
 class TestUnicodeNormalization:

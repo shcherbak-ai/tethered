@@ -42,8 +42,8 @@
  * pinned by a snapshot of its own modules, and its guarded events take the
  * same path as the owner's — but for the child-policy variable, which is
  * the whole process's and not a joined interpreter's to change (see
- * verified_event).  Joining is only possible before the interpreter has
- * run anything but its startup files — see "The startup window".  Every
+ * verified_event).  Joining is only possible while the interpreter starts —
+ * see "The startup window", also for what that is worth.  Every
  * interpreter that is neither the owner nor joined is refused the
  * operations tethered guards (other_interpreter_event), except that a
  * log-only policy refuses no connection or lookup anywhere.
@@ -62,12 +62,12 @@
  * with no such call in between, and references are released only after the
  * swap is complete.
  *
- * Also owns trusted reentrancy state for DNS resolution.  The Python-side
- * _in_hook ContextVar is a convenience flag; in locked mode, the C guardian
- * verifies its value against its own thread-local counter.  A mismatch
- * means someone set the ContextVar from Python without going through the
- * trusted C path (_guardian.resolve()), which calls the resolver captured
- * at activation and exempts nothing but that resolver's own lookup.
+ * Also makes the DNS lookups tethered needs for itself while a policy is
+ * locked (resolve()), with the resolver captured at activation, and is the
+ * only one to know which lookup that is: the hook lets the one event of
+ * that call pass, and the Python hook asks here (own_lookup()) before it
+ * does the same.  Nothing kept on the Python side is believed under a lock,
+ * so there is nothing there to forge.
  *
  * No policy matching in C.  Zero duplication of Python logic.
  */
@@ -246,10 +246,11 @@ static ATOMIC_INT       guardian_active = 0;
  * "Other" is relative to whoever took the lock: if a subinterpreter locks
  * a policy, the main interpreter is one of the others.
  *
- * The ID, not the address of the interpreter state.  CPython gives an ID
- * to one interpreter per process and never again, whereas the memory of a
- * destroyed interpreter's state is what the next one created is likely to
- * get — and that one would then pass for the owner, with a copy of
+ * The ID, not the address of the interpreter state.  A runtime gives an ID
+ * to one interpreter and never again (a runtime initialised anew starts
+ * over: see "The end of the runtime"), whereas the memory of a destroyed
+ * interpreter's state is what the next one created is likely to get — and
+ * that one would then pass for the owner, with a copy of
  * tethered that nothing pins.  With the ID, destroying the owning
  * interpreter leaves nobody who is the owner: the lock can no longer be
  * replaced or released.  The process stays locked; interpreters that have
@@ -402,9 +403,12 @@ hold_canonical_payload(int *generation)
 
 /*
  * Read config._serialized_payload into a new payload.  Returns 0 with
- * *out set — to NULL when the config has no such str, which is the case
- * for the stand-ins the guardian is exercised with on its own — or -1 with
- * MemoryError set.
+ * *out set — to NULL when the config has no such str, or one that is not
+ * text (lone surrogates), which is the case for the stand-ins the guardian
+ * is exercised with on its own — or -1 with an exception set.  Only those
+ * two errors are cleared: a payload that is there and could not be read,
+ * for lack of memory above all, must fail the caller.  Taken for a missing
+ * one, it would leave a policy locked that no interpreter can join.
  */
 static int
 payload_of(PyObject *config, Payload **out)
@@ -412,15 +416,22 @@ payload_of(PyObject *config, Payload **out)
     *out = NULL;
     PyObject *text = PyObject_GetAttrString(config, "_serialized_payload");
     if (text == NULL) {
+        if (!PyErr_ExceptionMatches(PyExc_AttributeError))
+            return -1;
         PyErr_Clear();
         return 0;
     }
-    Py_ssize_t len = 0;
-    const char *utf8 = PyUnicode_Check(text)
-        ? PyUnicode_AsUTF8AndSize(text, &len) : NULL;
-    if (utf8 == NULL) {
-        PyErr_Clear(); /* e.g. lone surrogates */
+    if (!PyUnicode_Check(text)) {
         Py_DECREF(text);
+        return 0;
+    }
+    Py_ssize_t len = 0;
+    const char *utf8 = PyUnicode_AsUTF8AndSize(text, &len);
+    if (utf8 == NULL) {
+        Py_DECREF(text);
+        if (!PyErr_ExceptionMatches(PyExc_UnicodeEncodeError))
+            return -1;
+        PyErr_Clear(); /* lone surrogates */
         return 0;
     }
     *out = new_payload(utf8, len);
@@ -439,12 +450,13 @@ payload_of(PyObject *config, Payload **out)
  *
  * The guardian cannot authenticate Python objects: code already running in
  * an interpreter could put fakes in place of tethered._core and present
- * those for pinning.  While an interpreter starts, no such code has run in
- * it yet — only site.py, the .pth files and what they import.  When site
- * has processed the .pth files it executes `import sitecustomize`, which
- * raises the audit event "import" with that name whether or not the module
- * exists; all of it happens before the call that creates the interpreter
- * returns.  The hook watches for that event, in every interpreter and
+ * those for pinning.  While an interpreter starts, what CPython runs in it
+ * is site.py, the .pth files and what they import, not the application.
+ * When site has processed the .pth files it executes `import
+ * sitecustomize`, which raises the audit event "import" with that name
+ * whether or not the module exists; all of it happens before the call that
+ * creates the interpreter returns.  The hook watches for that event, in
+ * every interpreter and
  * whether or not a policy is locked, and from then on the interpreter that
  * raised it can no longer join.
  *
@@ -461,8 +473,20 @@ payload_of(PyObject *config, Payload **out)
  *   ever close.  Also set if the record itself cannot be kept.
  *
  * All of it is C memory with no function that reopens a window, so nothing
- * done from Python can undo it.  Known limits, the same as for a child
- * process: code that can write startup files runs before the bootstrap.
+ * done from Python can undo it.  (Only the end of the runtime does, which
+ * leaves no interpreter: forget_runtime.)
+ *
+ * Known limits, stated in docs/security.md:
+ *
+ * - As for a child process, code that can write startup files runs before
+ *   the bootstrap.
+ * - Code written for it can be in an interpreter while it starts: CPython
+ *   lists the interpreter before the call that creates it returns, and lets
+ *   another thread run code in it (_interpreters.run_string()).  Asking
+ *   whether the caller of join() is the thread that starts the interpreter
+ *   would not close that: code that got in need not join itself, it can
+ *   leave something behind for that thread to run, such as another
+ *   builtins.__import__.
  */
 #define WINDOW_CHUNK_BITS  (1 << 15)   /* interpreters per chunk (4 KiB) */
 #define WINDOW_CHUNKS      2048        /* 67 million interpreters in all */
@@ -741,7 +765,7 @@ give_up_claim(int id)
  *
  * Called with that interpreter's GIL held, which is also what its threads
  * hold between taking the claim and writing claim_interp, and when they
- * give it up; and an interpreter ID is never given out twice.  So if the
+ * give it up; and no runtime gives an interpreter ID out twice.  So if the
  * claim is found under `id` here, no thread is about to release it and
  * nobody else can have taken it.  The serial tells the thread that took
  * it, should it still exist, that it holds nothing any more.
@@ -764,17 +788,8 @@ enum {
     ROLE_JOINED    /* it joined the lock while starting: no token */
 };
 
-/* Cached __code__ objects for caller verification of resolve().
- * Slot 0: _handle_getaddrinfo (the audit-hook DNS path).
- * Slot 1: _fallback_resolve   (the connect-time re-resolution path used to
- *                              repair DNS divergence under gevent +
- *                              load-balanced services).
- * NULL slots are skipped — fail closed if every slot is NULL. */
-#define EXPECTED_CALLER_COUNT 2
-static const char      *expected_caller_names[EXPECTED_CALLER_COUNT] = {
-    "_handle_getaddrinfo",
-    "_fallback_resolve",
-};
+/* The one function of tethered._core that resolve() serves. */
+#define RESOLVE_CALLER "_lookup_addresses"
 
 /*
  * The snapshot of one interpreter lives in an array of this many entries
@@ -800,9 +815,10 @@ static const char      *expected_caller_names[EXPECTED_CALLER_COUNT] = {
  * serves gives it up, it goes back to the pool (interp_id becomes
  * NO_INTERPRETER_ID) and the next interpreter to import the module takes
  * it.  A pointer to a struct, such as the one each thread caches, is
- * therefore always safe to read `interp_id` through, and an interpreter ID
- * is never given out twice: a thread that finds its own interpreter's ID
- * there is looking at its own interpreter's struct.
+ * therefore always safe to read `interp_id` through, and a runtime never
+ * gives an interpreter ID out twice: a thread that finds its own
+ * interpreter's ID there is looking at its own interpreter's struct.  (When
+ * the runtime ends, every struct goes back to the pool: forget_runtime.)
  */
 typedef struct GuardianState {
     ATOMIC_INT interp_id;
@@ -833,13 +849,12 @@ typedef struct GuardianState {
      * filesystem and environment events. */
     PyObject *egress_blocked_cls;
     PyObject *subprocess_blocked_cls;
-    PyObject *in_hook_var;        /* _in_hook ContextVar (strong ref) */
     /* The resolver resolve() calls (strong ref): _socket.getaddrinfo as it
      * was when this interpreter took or joined the lock.  Holding the
-     * callable — not the module — means a later `_socket.getaddrinfo = ...`
-     * cannot put other code inside the trusted resolution window. */
+     * callable, not the module, means a later `_socket.getaddrinfo = ...`
+     * is not what gets called with the host that own_lookup() vouches for. */
     PyObject *resolver;
-    PyObject *expected_caller_codes[EXPECTED_CALLER_COUNT]; /* strong refs */
+    PyObject *resolve_caller;     /* RESOLVE_CALLER's __code__ (strong ref) */
 
     /* The live snapshot.  snapshot_epoch changes whenever the array is
      * replaced or cleared. */
@@ -936,23 +951,30 @@ standing(GuardianState *st, int id)
     return STANDS_OUTSIDE;
 }
 
-/* Thread-local trusted reentrancy counter for DNS resolution: non-zero
- * while this thread is inside resolve()'s call to the resolver (the
- * "resolution window").  Invisible to Python — only C functions can
- * modify it.
+/*
+ * tethered's own lookup: the host object that resolve() has handed to the
+ * resolver on this thread, until the event of that very call has been
+ * recognised (py_own_lookup), else NULL.  Borrowed: only compared, and the
+ * caller of resolve() holds it for as long as it is here.
  *
- * A thread is not tied to one interpreter: code that runs inside the
- * window can enter another interpreter on the same thread.  The window
- * therefore belongs to the interpreter that opened it (resolving_interp),
- * and no other interpreter's events are exempted by it. */
-static THREAD_LOCAL int resolving_depth = 0;
+ * The object and not the thread or the name.  Other code can run on this
+ * thread between resolve() and the event (the resolver encodes a host with
+ * a codec written in Python, and a signal handler can run in there), and
+ * nothing it does is tethered's lookup, a lookup of the same name included.
+ * _core makes the object for the one call, so no other event carries it.
+ *
+ * That code can also enter another interpreter on the same thread: the
+ * object belongs to the interpreter that called resolve().
+ */
+static THREAD_LOCAL PyObject *resolving_host = NULL;
 static THREAD_LOCAL int resolving_interp = NO_INTERPRETER_ID;
 
-/* Is this thread inside a resolution window that interpreter `id` opened? */
+/* Is `host` the object of the lookup that interpreter `id` (the calling
+ * one) is making on this thread through resolve(), still to be recognised? */
 static int
-in_resolution_window(int id)
+is_own_lookup(int id, PyObject *host)
 {
-    return resolving_depth > 0 && resolving_interp == id;
+    return host == resolving_host && host != NULL && resolving_interp == id;
 }
 
 /* ── Tamper alert ────────────────────────────────────────────────── */
@@ -1157,47 +1179,19 @@ verify_integrity(GuardianState *st)
     return 1; /* integrity intact */
 }
 
-/* ── ContextVar consistency check ───────────────────────────────── */
-
-/*
- * Verify that the _in_hook ContextVar matches C-owned trusted state.
- *
- * _in_hook should only be True while this thread is inside
- * _guardian.resolve() on behalf of this interpreter (`id`).  Only
- * consulted for socket events.
- *
- * Returns 1 if consistent, 0 if tampered.
- */
-static int
-check_contextvar_consistency(GuardianState *st, int id)
-{
-    /* Use PyContextVar_Get (direct C API) instead of PyObject_CallMethod —
-     * this is the audit-event hot path, and method dispatch through Python
-     * adds measurable overhead.  The ContextVar carries a registered default
-     * of False, so passing NULL for default_value yields a strong reference
-     * to the default when the var is unset in this context. */
-    if (st->in_hook_var != NULL) {
-        PyObject *val = NULL;
-        if (PyContextVar_Get(st->in_hook_var, NULL, &val) == 0 && val != NULL) {
-            int is_true = PyObject_IsTrue(val);
-            Py_DECREF(val);
-            if (is_true && !in_resolution_window(id))
-                return 0; /* _in_hook True without C-owned resolution */
-        } else {
-            PyErr_Clear();
-        }
-    }
-
-    return 1; /* consistent */
-}
-
 /* ── Which events are guarded ────────────────────────────────────── */
 
 /*
- * The guardian verifies integrity on exactly the events the Python hook
- * enforces something on — a Python-side guard that has been replaced must
- * not get to decide.  Keep these lists in step with _core.py
- * (_SUBPROCESS_EVENTS, _PTH_FS_EVENTS, and the environment events).
+ * The guardian verifies integrity on the events the Python hook decides
+ * about a connection, a lookup, a launch, the bootstrap files or the policy
+ * variable on: a Python-side guard that has been replaced must not get to
+ * decide.  Keep these lists in step with _core.py (_SUBPROCESS_EVENTS,
+ * _PTH_FS_EVENTS, and the environment events).
+ *
+ * Not on `import`, on which the Python hook refuses uvloop and pycares:
+ * that keeps a deployment from running unenforced without anyone noticing
+ * and is no barrier to code written against tethered, which can load other
+ * native code.  (The C hook looks at `import` for the startup window only.)
  */
 enum {
     EVENT_IGNORED = 0,
@@ -1475,17 +1469,21 @@ env_key_is_policy_var(PyObject *args)
 }
 
 /*
- * Could the operating system take this key — one env_key_is_policy_var()
- * matched — for the child-policy variable?
+ * Could the operating system take this key for the child-policy variable?
  *
  * The narrower question, for where a match is a refusal and not merely a
- * verification (a joined interpreter's events): an interpreter that is
- * otherwise free to set variables must not be refused every name that has
- * a non-ASCII character in it.  Names are compared unit for unit, so
- * another length is another variable; a non-ASCII character of the Basic
- * Multilingual Plane may be one Windows folds onto the letter in its
- * place and matches any; nothing folds onto the bytes of a POSIX name.
- * Still at least as inclusive as the Python-side matching.
+ * verification (the events of a joined interpreter and of one outside the
+ * lock): an interpreter that is otherwise free to set variables must not be
+ * refused every name that has a non-ASCII character in it.  Names are
+ * compared unit for unit, so another length is another variable.
+ *
+ * - bytes is what POSIX passes, where a name is its bytes: every one has to
+ *   be the same.  Windows passes no bytes; an event raised by hand there is
+ *   judged by the rule for names there, without regard to ASCII case (as
+ *   _core._ENV_NAMES_IGNORE_CASE has it).
+ * - str is what Windows passes: compared without regard to ASCII case, and
+ *   a non-ASCII character of the Basic Multilingual Plane may be one
+ *   Windows folds onto the letter in its place, so it matches any.
  */
 static int
 env_key_names_policy_var(PyObject *args)
@@ -1496,8 +1494,17 @@ env_key_names_policy_var(PyObject *args)
     PyObject *key = PyTuple_GET_ITEM(args, 0);
     Py_ssize_t expected = (Py_ssize_t)strlen(POLICY_VAR);
 
-    if (PyBytes_Check(key))
-        return 1; /* matched as ASCII, or not ASCII: not reasoned about */
+    if (PyBytes_Check(key)) {
+        if (PyBytes_GET_SIZE(key) != expected)
+            return 0;
+#ifdef _WIN32
+        return text_mentions(PyUnicode_1BYTE_KIND, PyBytes_AS_STRING(key),
+                             expected, POLICY_VAR);
+#else
+        return memcmp(PyBytes_AS_STRING(key), "_TETHERED_CHILD_POLICY",
+                      (size_t)expected) == 0;
+#endif
+    }
     if (!PyUnicode_Check(key) || !unicode_readable(key))
         return 1;
     if (PyUnicode_GET_LENGTH(key) != expected)
@@ -1528,6 +1535,19 @@ is_connect_event(const char *event)
     return (strcmp(event, "socket.connect") == 0 ||
             strcmp(event, "socket.sendto") == 0 ||
             strcmp(event, "socket.sendmsg") == 0);
+}
+
+/* Is this a sendmsg() that names no destination?  Its event carries None
+ * for the address: a write on a connected socket, whose data goes where
+ * connect() was let go, like that of send(), which raises no event at all.
+ * asyncio's selector transports write that way from Python 3.12.  The same
+ * test as in _core._handle_connect(), which lets it pass. */
+static int
+is_connected_write(const char *event, PyObject *args)
+{
+    return strcmp(event, "socket.sendmsg") == 0 &&
+           PyTuple_Check(args) && PyTuple_GET_SIZE(args) >= 2 &&
+           PyTuple_GET_ITEM(args, 1) == Py_None;
 }
 
 /* The lookups the Python hook enforces a policy on (socket.getaddrinfo and
@@ -1709,8 +1729,9 @@ refuse_other_interpreter(const char *event, int kind, PyObject *args)
  * what tethered guards — connections and datagrams, lookups, process
  * launches, changes to tethered.pth / tethered.start and to the policy
  * variable — and leave everything else alone, so that such an interpreter
- * keeps working for computation.  The guardian matches no policy, so
- * "refuse" is all it can say: not even loopback is reachable.
+ * keeps working for computation and with the connections it has open.  The
+ * guardian matches no policy, so "refuse" is all it can say: not even
+ * loopback can be connected to.
  *
  * Unless the policy is log-only.  Then the owner is refused no connection
  * or lookup either, and this interpreter's pass too, to whatever hook of
@@ -1724,6 +1745,8 @@ other_interpreter_event(const char *event, int kind, PyObject *args)
         /* Not socket.__new__, socket.bind, socket.getnameinfo, ...: the
          * Python hook enforces nothing on those either. */
         if (!is_connect_event(event) && !is_lookup_event(event))
+            return 0;
+        if (is_connected_write(event, args))
             return 0;
         if (ATOMIC_LOAD(guardian_log_only))
             return 0;
@@ -1740,7 +1763,7 @@ other_interpreter_event(const char *event, int kind, PyObject *args)
             return 0;
         break;
     case EVENT_ENV:
-        if (!env_key_is_policy_var(args))
+        if (!env_key_names_policy_var(args))
             return 0;
         break;
     default:
@@ -1795,33 +1818,12 @@ static int
 verified_socket_event(GuardianState *st, int id, const char *event,
                       PyObject *args)
 {
-    /*
-     * Inside the resolution window (this thread is in resolve()'s call
-     * to the resolver, for this interpreter), the resolver's own lookup is
-     * trusted and nothing else is:
-     *
-     * - socket.getaddrinfo is the event the resolver itself raises —
-     *   let it through without re-entering the checks below;
-     * - a connection or datagram has no business happening here.  The
-     *   Python hook would wave it through (its reentrancy flag is
-     *   set), so refuse it outright, whatever the policy says;
-     * - every other socket event takes the normal path.
-     */
-    if (in_resolution_window(id)) {
-        if (strcmp(event, "socket.getaddrinfo") == 0)
-            return 0;
-        if (is_connect_event(event))
-            return refuse_socket_event(
-                st, event, args, "unknown (inside DNS resolution)");
-    }
-
-    /* Check ContextVar consistency BEFORE integrity check.  Detects
-     * _in_hook.set(True) without corresponding C-owned trusted state. */
-    if (!check_contextvar_consistency(st, id)) {
-        write_tamper_alert(st);
-        return refuse_socket_event(st, event, args,
-                                   "unknown (ContextVar tamper)");
-    }
+    /* The event of tethered's own lookup, made a moment after the event it
+     * belongs to was verified.  Every other event takes the path below, also
+     * one that is raised while such a lookup is under way. */
+    if (resolving_host != NULL && strcmp(event, "socket.getaddrinfo") == 0 &&
+        is_own_lookup(id, socket_event_subject(event, args)))
+        return 0;
 
     if (verify_integrity(st))
         return 0; /* All good — Python hook handles enforcement */
@@ -1986,9 +1988,12 @@ guardian_hook(const char *event, PyObject *args, void *userData)
  * PySys_AddAuditHook() first raises a "sys.addaudithook" event.  If an
  * existing hook answers it with a RuntimeError, the new hook is not added
  * and the call reports success all the same ("callers cannot assume that
- * their hook has been added unless they control all existing hooks").  A
- * guardian without its hook would lock a policy and enforce nothing, so
- * the hook is asked whether it is there before anything is committed.
+ * their hook has been added unless they control all existing hooks").  And
+ * a hook that was there can be gone: finalizing the runtime removes them
+ * all, while this module's C memory lives on in a program that then
+ * initialises Python again.  A guardian without its hook would lock a
+ * policy and enforce nothing, so every activation asks the hook whether it
+ * is there before anything is committed.
  */
 
 enum {
@@ -2033,31 +2038,51 @@ runs_without_site(void)
 }
 
 /*
+ * The ID of the newest interpreter there is, or -1.  Leaves no exception.
+ *
+ * CPython puts a new interpreter at the head of its list, so the head has
+ * the highest ID.  The rest of the list is not walked: it changes under a
+ * lock this module cannot take, and a thread with a GIL of its own can be
+ * destroying any of the interpreters in it, whose memory is then gone.  The
+ * head can go as well, in the few instructions between being named and being
+ * read: there is no way to hold on to it.  So it is asked for again, which
+ * tells whether what was read was an interpreter's ID: one that is still
+ * the head had not been taken off the list, and that comes before its
+ * memory is freed.
+ */
+static int64_t
+newest_interpreter_id(void)
+{
+    int64_t id;
+    PyInterpreterState *head, *again = PyInterpreterState_Head();
+
+    do {
+        head = again;
+        id = PyInterpreterState_GetID(head);
+        again = PyInterpreterState_Head();
+    } while (again != head);
+    PyErr_Clear();
+    return id;
+}
+
+/*
  * The hook has just been confirmed to be installed: from here on the start
  * of every new interpreter is observed.  Record which interpreters exist
  * already — theirs was not — as the highest of their IDs (IDs are given
- * out in ascending order, and never twice).  The hook first, then this:
- * an interpreter created in between counts as one that existed.
+ * out in ascending order, and by one runtime never twice).  The hook first,
+ * then this: an interpreter created in between counts as one that existed.
  */
 static void
 start_watching_interpreters(void)
 {
-    int64_t highest = -1;
-
-    /* Once, for the life of the process.  Windows are recorded relative to
+    /* Once, for the life of the runtime.  Windows are recorded relative to
      * window_base: were it ever to change, every one recorded so far would
      * be read as some other interpreter's.  (While it is INT_MAX none can
      * have been recorded.) */
     if (ATOMIC_LOAD(window_base) != INT_MAX)
         return;
 
-    for (PyInterpreterState *interp = PyInterpreterState_Head();
-         interp != NULL; interp = PyInterpreterState_Next(interp)) {
-        int64_t id = PyInterpreterState_GetID(interp);
-        if (id > highest)
-            highest = id;
-    }
-    PyErr_Clear();
+    int64_t highest = newest_interpreter_id();
 
     int own = current_interpreter_id();
     int base = INT_MAX; /* nobody can join */
@@ -2069,8 +2094,7 @@ start_watching_interpreters(void)
     ATOMIC_STORE(window_base, base);
 }
 
-static ATOMIC_INT hook_installed = 0;  /* confirmed by a probe */
-static ATOMIC_INT hook_added = 0;      /* PySys_AddAuditHook() has reported success */
+static ATOMIC_INT hook_added = 0; /* PySys_AddAuditHook() has reported success */
 /* One thread at a time looks for the hook and adds it: two interpreters
  * with their own GILs can be locking a policy for the first time at the
  * same moment, and the hook must not be added twice. */
@@ -2081,11 +2105,8 @@ static THREAD_LOCAL int installing_here = 0;
 static int
 install_hook(void)
 {
-    if (ATOMIC_LOAD(hook_installed))
-        return 0; /* another thread did it while this one waited */
-
-    /* An earlier attempt may have left a hook that could not be confirmed
-     * then: look before adding another. */
+    /* An earlier activation may have added it, and may have left a hook
+     * that could not be confirmed then: look before adding another. */
     int state = ATOMIC_LOAD(hook_added) ? probe_hook() : HOOK_ABSENT;
     if (state == HOOK_ABSENT) {
         /* Fails for an existing hook that refuses with anything but a
@@ -2107,24 +2128,21 @@ install_hook(void)
         return -1;
     }
     start_watching_interpreters();
-    ATOMIC_STORE(hook_installed, 1);
     return 0;
 }
 
 /*
  * Make sure guardian_hook is installed, adding it if it is not — and never
- * a second time.  Returns 0, or -1 with an exception set, in which case
- * nothing is remembered as installed and a later activation tries again.
+ * a second one.  Returns 0, or -1 with an exception set; a later activation
+ * looks again either way.
  *
- * The hook is process-lifetime: installing it for an activation that then
- * fails is harmless (it does nothing while the guardian is inactive).
+ * The hook stays as long as the runtime: installing it for an activation
+ * that then fails is harmless (it does nothing while the guardian is
+ * inactive).
  */
 static int
 ensure_hook_installed(void)
 {
-    if (ATOMIC_LOAD(hook_installed))
-        return 0;
-
     if (installing_here) {
         /* An audit hook, called because this thread is adding ours, is
          * locking a policy itself. */
@@ -2134,7 +2152,7 @@ ensure_hook_installed(void)
         return -1;
     }
     while (ATOMIC_EXCHANGE(hook_installing, 1)) {
-        /* A thread of another interpreter is at it.  Let go of the GIL
+        /* Another thread is at it.  Let go of the GIL
          * meanwhile: nothing here needs it, and the hooks that thread is
          * calling may. */
         PyThreadState *tstate = PyEval_SaveThread();
@@ -2198,6 +2216,73 @@ watch_forks(void)
         (void)pthread_atfork(before_fork, after_fork_in_parent,
                              after_fork_in_child);
 #endif
+}
+
+/* ── The end of the runtime ──────────────────────────────────────── */
+
+/*
+ * A program that embeds Python can finalize the runtime and initialise it
+ * again in the same process.  The C memory of this module survives that.
+ * Its audit hook does not, nor does any interpreter, and the next runtime
+ * gives out interpreter IDs from 0 again.  So everything kept here under an
+ * interpreter's ID ends with the runtime, and the lock with it: left as it
+ * was, the lock would be held by nobody and the next main interpreter would
+ * pass for the owner.  (The policy variable stays in the environment, as
+ * for any process image that follows this one: the bootstrap of the next
+ * runtime puts the policy in place again.)
+ *
+ * Registered with Py_AtExit(), whose callbacks Py_FinalizeEx() runs once
+ * its own work is done and nothing else runs, so no runtime that is alive
+ * loses its lock this way.  No interpreter exists by then and no Python API
+ * may be used.  Should CPython have no room for the callback (it takes 32),
+ * a lock still held at the end stays held: the next runtime can then lock
+ * nothing, which fails closed.
+ */
+static ATOMIC_INT runtime_end_watched = 0;
+
+static void
+forget_runtime(void)
+{
+    mutex_lock();
+    ATOMIC_STORE(guardian_active, 0);
+    ATOMIC_STORE(guardian_owner_id, NO_INTERPRETER_ID);
+    next_generation();
+    Payload *released = canonical_payload;
+    canonical_payload = NULL;
+
+    ATOMIC_STORE(window_base, INT_MAX);
+    ATOMIC_STORE(joins_disabled, 0);
+    for (int i = 0; i < WINDOW_CHUNKS; i++) {
+        if (window_chunks[i] != NULL)
+            memset(window_chunks[i], 0, WINDOW_CHUNK_BITS / 8);
+    }
+
+    /* An interpreter's struct is given back when its module is freed.  One
+     * whose module outlived it (something kept a reference) names objects
+     * that no longer exist: they are let go of, not released. */
+    for (GuardianState *st = all_states; st != NULL; st = st->next) {
+        GuardianState *next = st->next;
+
+        PyMem_RawFree(st->snapshot);
+        memset(st, 0, sizeof(*st));
+        st->next = next;
+        ATOMIC_STORE(st->interp_id, NO_INTERPRETER_ID);
+    }
+    mutex_unlock();
+    drop_payload(released);
+
+    ATOMIC_STORE(hook_added, 0);
+    (void)next_claim_serial();
+    ATOMIC_STORE(claim_interp, NO_INTERPRETER_ID);
+    ATOMIC_STORE(claim_taken, 0);
+    ATOMIC_STORE(runtime_end_watched, 0);
+}
+
+static void
+watch_runtime_end(void)
+{
+    if (!ATOMIC_EXCHANGE(runtime_end_watched, 1))
+        (void)Py_AtExit(forget_runtime);
 }
 
 /* ── Snapshot management ─────────────────────────────────────────── */
@@ -2483,19 +2568,24 @@ unpublish_config(GuardianState *st, PyObject *ns, PyObject *displaced)
 
 /* ── Helpers: read what the guardian needs from _core's namespace ── */
 
-/* Return a new reference to namespace[name]; KeyError if it is missing. */
+/* Return a new reference to namespace[name]; KeyError if it is missing, and
+ * any other failure as it is.  (PyDict_GetItemString() reports none: a key
+ * there was no memory for came out as a name that _core does not have.) */
 static PyObject *
 namespace_get(PyObject *ns, const char *name)
 {
-    PyObject *value = PyDict_GetItemString(ns, name); /* borrowed */
-    if (value == NULL) {
+    PyObject *key = PyUnicode_FromString(name);
+    if (key == NULL)
+        return NULL;
+    PyObject *value = PyDict_GetItemWithError(ns, key); /* borrowed */
+    Py_XINCREF(value);
+    Py_DECREF(key);
+    if (value == NULL && !PyErr_Occurred()) {
         /* (PyErr_Format needs an ASCII format string.) */
         PyErr_Format(PyExc_KeyError,
                      "tethered._core has no '%s': cannot activate the guardian",
                      name);
-        return NULL;
     }
-    Py_INCREF(value);
     return value;
 }
 
@@ -2527,13 +2617,11 @@ typedef struct {
     PyObject *token;
     PyObject *egress_cls;
     PyObject *subprocess_cls;
-    PyObject *in_hook;
     PyObject *resolver;
-    PyObject *caller_codes[EXPECTED_CALLER_COUNT];
+    PyObject *resolve_caller;
 } Holdings;
 
-#define EMPTY_HOLDINGS \
-    { NULL, NULL, NULL, NULL, NULL, NULL, NULL, { NULL, NULL } }
+#define EMPTY_HOLDINGS { NULL, NULL, NULL, NULL, NULL, NULL, NULL }
 
 static void
 release_holdings(Holdings *h)
@@ -2543,10 +2631,8 @@ release_holdings(Holdings *h)
     Py_CLEAR(h->token);
     Py_CLEAR(h->egress_cls);
     Py_CLEAR(h->subprocess_cls);
-    Py_CLEAR(h->in_hook);
     Py_CLEAR(h->resolver);
-    for (int i = 0; i < EXPECTED_CALLER_COUNT; i++)
-        Py_CLEAR(h->caller_codes[i]);
+    Py_CLEAR(h->resolve_caller);
 }
 
 /* Exchange the live holdings of `st` with *h.  Pointer moves only: no
@@ -2562,20 +2648,17 @@ swap_holdings(GuardianState *st, Holdings *h)
     SWAP(st->token, h->token);
     SWAP(st->egress_blocked_cls, h->egress_cls);
     SWAP(st->subprocess_blocked_cls, h->subprocess_cls);
-    SWAP(st->in_hook_var, h->in_hook);
     SWAP(st->resolver, h->resolver);
-    for (int i = 0; i < EXPECTED_CALLER_COUNT; i++)
-        SWAP(st->expected_caller_codes[i], h->caller_codes[i]);
+    SWAP(st->resolve_caller, h->resolve_caller);
 #undef SWAP
 }
 
 /*
  * Fill `h` with what the guardian holds of the namespace `ns` and the
  * config for one interpreter, the token apart: the exception classes, the
- * ContextVar, the code objects resolve() accepts as callers, and — unless
- * `resolver` is given, to be kept — this interpreter's _socket.getaddrinfo
- * as it is now.  Returns -1 with an exception set; the caller releases
- * `h` either way.
+ * code object of the function resolve() serves, and — unless `resolver` is
+ * given, to be kept — this interpreter's _socket.getaddrinfo as it is now.
+ * Returns -1 with an exception set; the caller releases `h` either way.
  */
 static int
 gather_holdings(Holdings *h, PyObject *ns, PyObject *config,
@@ -2592,16 +2675,9 @@ gather_holdings(Holdings *h, PyObject *ns, PyObject *config,
     h->subprocess_cls = namespace_get(ns, "SubprocessBlocked");
     if (h->subprocess_cls == NULL)
         return -1;
-    h->in_hook = namespace_get(ns, "_in_hook");
-    if (h->in_hook == NULL)
+    h->resolve_caller = namespace_get_code(ns, RESOLVE_CALLER);
+    if (h->resolve_caller == NULL)
         return -1;
-
-    /* Expected __code__ objects for caller verification of resolve(). */
-    for (int i = 0; i < EXPECTED_CALLER_COUNT; i++) {
-        h->caller_codes[i] = namespace_get_code(ns, expected_caller_names[i]);
-        if (h->caller_codes[i] == NULL)
-            return -1;
-    }
 
     if (resolver != NULL) {
         Py_INCREF(resolver);
@@ -3092,10 +3168,10 @@ py_deactivate(PyObject *self, PyObject *args)
     if (st == NULL)
         return NULL;
 
-    /* Nothing is locked: nothing to do, and _config is the caller's to
-     * rebind.  The return value tells the two cases apart.  An interpreter
-     * that had joined the lock that is gone lets go of what the guardian
-     * still holds for it. */
+    /* Nothing is locked: nothing to release, and _config is the caller's
+     * to rebind.  The return value tells the two cases apart.  One thing is
+     * done all the same: an interpreter that had joined the lock that is
+     * gone lets go of what the guardian still holds for it. */
     if (!ATOMIC_LOAD(guardian_active)) {
         if (st->role != ROLE_NONE)
             drop_role(st);
@@ -3280,13 +3356,58 @@ py_process_policy_env(PyObject *self, PyObject *Py_UNUSED(ignored))
 /* ── C-guarded DNS resolution ───────────────────────────────────── */
 
 /*
+ * Call `resolver` for `args` (host, port, family, type, proto, flags) with
+ * the host marked as tethered's own lookup, for this thread and interpreter
+ * `id`.  What was marked before is put back on every path out: a signal
+ * handler that runs between an outer resolve() and its event can end up here
+ * with a lookup of its own.  Returns what the resolver returns.
+ */
+static PyObject *
+resolve_marked(PyObject *resolver, int id, PyObject *args)
+{
+    PyObject *outer_host = resolving_host;
+    int outer_interp = resolving_interp;
+
+    resolving_host = PyTuple_GET_ITEM(args, 0);
+    resolving_interp = id;
+    PyObject *result = PyObject_CallObject(resolver, args);
+    resolving_host = outer_host;
+    resolving_interp = outer_interp;
+    return result;
+}
+
+/*
+ * own_lookup(host) → bool: is this the host object of the lookup that the
+ * calling thread is making through resolve()?  True once for each, for the
+ * event the resolver raises: the Python hook asks when that event arrives,
+ * and lets it pass.  The caller can only be told, or use the answer up: an
+ * event the Python hook does not recognise is checked like any other.
+ */
+static PyObject *
+py_own_lookup(PyObject *self, PyObject *host)
+{
+    (void)self;
+    if (!is_own_lookup(current_interpreter_id(), host))
+        Py_RETURN_FALSE;
+    resolving_host = NULL;
+    Py_RETURN_TRUE;
+}
+
+/*
  * resolve(host, port, family, type, proto, flags) → list
  *
  * Calls the resolver captured at activation (the original
- * _socket.getaddrinfo) inside the "resolution window": while the call is
- * running, the guardian hook lets this thread's socket.getaddrinfo events
- * through and refuses any connection or datagram.  Only the two Python
- * functions that tethered resolves from may call it (frame __code__ check).
+ * _socket.getaddrinfo).  The guardian hook lets the socket.getaddrinfo event
+ * of that call through, which it knows by the host object, and checks
+ * whatever else happens on the thread meanwhile like any other event.  Only
+ * a frame that runs the code of the Python function tethered resolves from
+ * may call it (frame __code__ check).
+ *
+ * That keeps other code from calling this function; it is not a check of
+ * the name.  The policy is asked by the audit hook, before that function is
+ * called, so code written against tethered that calls the function itself,
+ * or runs its code object, has any name looked up.  A lookup is all it gets:
+ * docs/security.md lists it.
  *
  * That is for the interpreter that holds the lock and for one that has
  * joined it, each with its own resolver and its own callers.  A caller
@@ -3320,8 +3441,8 @@ py_resolve(PyObject *self, PyObject *args)
      * one it gets them like its other socket events, and from its own
      * _socket.getaddrinfo: that is how its copy of tethered learns which
      * name an address came from, without which its log-only policy would
-     * report every connection made by hostname.  No resolution window is
-     * opened — nothing is refused here that a window would exempt.
+     * report every connection made by hostname.  (Marked as its own all the
+     * same: that copy would otherwise look the name up for this lookup too.)
      */
     if (stands == STANDS_OUTSIDE) {
         if (!ATOMIC_LOAD(guardian_log_only)) {
@@ -3332,10 +3453,12 @@ py_resolve(PyObject *self, PyObject *args)
         PyObject *socket_module = PyImport_ImportModule("_socket");
         if (socket_module == NULL)
             return NULL;
-        PyObject *found = PyObject_CallMethod(
-            socket_module, "getaddrinfo", "OOiiii",
-            host, port, family, socktype, proto, flags);
+        PyObject *own_resolver = PyObject_GetAttrString(socket_module, "getaddrinfo");
         Py_DECREF(socket_module);
+        if (own_resolver == NULL)
+            return NULL;
+        PyObject *found = resolve_marked(own_resolver, id, args);
+        Py_DECREF(own_resolver);
         return found;
     }
     if (stands == STANDS_BEREFT) {
@@ -3343,24 +3466,15 @@ py_resolve(PyObject *self, PyObject *args)
         return NULL;
     }
 
-    /* Caller verification: only the cached authorized callers
-     * (_handle_getaddrinfo and _fallback_resolve) may call this.
+    /* Caller verification: only RESOLVE_CALLER may call this.
      * Fail closed if no Python frame is available — a missing frame means
      * the caller is non-Python (e.g. a C extension) and cannot be verified,
-     * so we cannot grant trust.  All-NULL slots also fail closed (no
-     * authorized caller registered → resolve unavailable). */
+     * so we cannot grant trust. */
     PyFrameObject *frame = PyEval_GetFrame();
     if (frame == NULL)
         return raise_blocked_py(st, "unauthorized _guardian.resolve() call");
     PyCodeObject *code = PyFrame_GetCode(frame);  /* strong ref */
-    int valid = 0;
-    for (int i = 0; i < EXPECTED_CALLER_COUNT; i++) {
-        PyObject *expected = st->expected_caller_codes[i];
-        if (expected != NULL && (PyObject *)code == expected) {
-            valid = 1;
-            break;
-        }
-    }
+    int valid = ((PyObject *)code == st->resolve_caller);
     Py_DECREF(code);
     if (!valid)
         return raise_blocked_py(st, "unauthorized _guardian.resolve() call");
@@ -3374,22 +3488,8 @@ py_resolve(PyObject *self, PyObject *args)
     /* Own reference: the resolver releases the GIL, and a deactivation on
      * another thread would drop the struct's meanwhile. */
     Py_INCREF(resolver);
-
-    /* Open the resolution window for this thread and this interpreter, and
-     * put back what was there on every path out, whether the resolver
-     * returns or raises.  (A window another interpreter opened on this
-     * thread does not nest with this one: see resolving_interp.) */
-    int outer_depth = resolving_depth;
-    int outer_interp = resolving_interp;
-    resolving_depth = (outer_interp == id) ? outer_depth + 1 : 1;
-    resolving_interp = id;
-    PyObject *result = PyObject_CallFunction(
-        resolver, "OOiiii", host, port, family, socktype, proto, flags);
-    resolving_depth = outer_depth;
-    resolving_interp = outer_interp;
-
+    PyObject *result = resolve_marked(resolver, id, args);
     Py_DECREF(resolver);
-
     return result;
 }
 
@@ -3555,8 +3655,9 @@ static PyMethodDef guardian_methods[] = {
      "deactivate(token, replacement=None) -> bool: unlock.\n\n"
      "Requires the lock token object (compared by identity).  Binds\n"
      "tethered._core._config = replacement in the same step and returns\n"
-     "True.  Returns False, having done nothing, when the guardian is not\n"
-     "active."},
+     "True.  When the guardian is not active, binds nothing and returns\n"
+     "False; what it still holds for an interpreter that had joined a lock\n"
+     "since released is let go of."},
     {"is_active",   py_is_active,   METH_NOARGS,
      "Return True if the guardian is active: a policy is locked, by this\n"
      "interpreter or by another one of the process."},
@@ -3578,6 +3679,9 @@ static PyMethodDef guardian_methods[] = {
      "Unlike os.environ, this shows changes made by other interpreters."},
     {"resolve",     py_resolve,     METH_VARARGS,
      "C-guarded DNS resolution with caller verification."},
+    {"own_lookup",  py_own_lookup,  METH_O,
+     "own_lookup(host) -> bool: True, once, when `host` is the very object\n"
+     "the calling thread's resolve() has handed to the resolver."},
     {NULL, NULL, 0, NULL}
 };
 
@@ -3598,6 +3702,7 @@ guardian_exec(PyObject *module)
         return -1;
     }
     watch_forks();
+    watch_runtime_end();
     if (add_activation_claim(module) < 0)
         return -1;
 
@@ -3653,10 +3758,8 @@ guardian_traverse(PyObject *module, visitproc visit, void *arg)
     Py_VISIT(st->core_namespace);
     Py_VISIT(st->egress_blocked_cls);
     Py_VISIT(st->subprocess_blocked_cls);
-    Py_VISIT(st->in_hook_var);
     Py_VISIT(st->resolver);
-    for (int i = 0; i < EXPECTED_CALLER_COUNT; i++)
-        Py_VISIT(st->expected_caller_codes[i]);
+    Py_VISIT(st->resolve_caller);
     for (int i = 0; i < st->snapshot_count; i++) {
         Py_VISIT(st->snapshot[i].owner);
         Py_VISIT(st->snapshot[i].name);
@@ -3759,7 +3862,7 @@ static struct PyModuleDef guardian_module = {
     "Snapshots identity of all critical Python objects at activation.\n"
     "On tamper detection, blocks ALL network access and refuses the\n"
     "guarded launch, filesystem and environment operations (fail-closed).\n"
-    "Owns trusted reentrancy state for DNS resolution.\n\n"
+    "Makes tethered's own DNS lookups and vouches for their events.\n\n"
     "The lock is process-wide.  An interpreter created while it is held\n"
     "joins it during its own startup, with a pinned copy of the policy.\n"
     "Every interpreter that neither took the lock nor joined it is refused\n"

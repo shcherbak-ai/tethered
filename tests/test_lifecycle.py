@@ -26,6 +26,7 @@ import pytest
 
 import tethered
 import tethered._core as _core
+from tethered import _autoactivate
 
 POLICY_VAR = _core._CHILD_POLICY_ENV
 guardian = _core._c_guardian
@@ -369,8 +370,9 @@ class TestSerializedTransitions:
         probes = 0
         try:
             for _ in stepper.pauses():
-                if _core._ip_map_lock.locked():
+                if not _core._ip_map_lock.acquire(blocking=False):
                     continue  # the paused thread holds the lock the connect hook needs
+                _core._ip_map_lock.release()
                 assert guardian.verify() is True
                 assert _try_connect(loopback_port) == "connected"
                 probes += 1
@@ -510,6 +512,138 @@ def _in_a_thread(call) -> tuple[threading.Thread, threading.Event, list[BaseExce
     thread = threading.Thread(target=run, daemon=True)
     thread.start()
     return thread, done, errors
+
+
+class _Arrived(Exception):
+    """Set on a thread from outside, as the time limits of some task queues are."""
+
+
+class _LockUser:
+    """A thread that makes a call for which it needs a lock."""
+
+    def __init__(self, call) -> None:
+        self._call = call
+        self._errors: list[BaseException] = []
+        self._over, self._checked = threading.Event(), threading.Event()
+
+    def _run(self, lock) -> None:
+        try:
+            self._call()
+        except BaseException as exc:
+            self._errors.append(exc)
+        self._over.set()
+        self._checked.wait(60)
+        # Nothing to release if the test went well; if it did not, the next
+        # test would wait for ever.
+        with contextlib.suppress(RuntimeError):
+            while True:
+                lock.release()
+
+    def is_interrupted_at(self, lock) -> None:
+        """An exception that is pending as the call takes ``lock`` leaves it free.
+
+        Python 3.14 raises it between ``__enter__`` and the block, and never
+        calls ``__exit__``.  It is set on the thread while it waits for the
+        lock, so that it is pending when the lock is taken.
+        """
+        thread = threading.Thread(target=self._run, args=(lock,), daemon=True)
+        with lock:
+            thread.start()
+            assert not self._over.wait(0.3)  # it waits for the lock
+            set_on = ctypes.pythonapi.PyThreadState_SetAsyncExc(
+                ctypes.c_ulong(thread.ident), ctypes.py_object(_Arrived)
+            )
+            assert set_on == 1
+        try:
+            assert self._over.wait(30)
+            assert [type(error) for error in self._errors] == [_Arrived]
+            free = lock.acquire(timeout=2)
+            if free:
+                lock.release()
+        finally:
+            self._checked.set()
+            thread.join(30)
+        assert free, "the lock is still taken"
+
+
+class TestAnExceptionThatArrivesAsALockIsTaken:
+    """No lock of tethered's stays taken by it: any thread that needs it would wait for ever."""
+
+    ADDRESS = "203.0.113.7"
+
+    @pytest.fixture(autouse=True)
+    def _a_policy(self, monkeypatch):
+        answer = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (self.ADDRESS, 0))]
+        monkeypatch.setattr(_core, "_lookup_addresses", lambda *args: answer)
+        tethered.activate(allow=["prior.test"], external_subprocess_policy="allow")
+
+    def test_the_installation_of_the_hook(self, monkeypatch):
+        monkeypatch.setattr(_core, "_hook_installed", False)
+        _LockUser(_core._install_hook).is_interrupted_at(_core._state_lock)
+
+    @pytest.mark.parametrize(
+        "call",
+        [
+            pytest.param(
+                lambda: _core._handle_connect(
+                    _core._config, (), "socket.connect", (None, ("203.0.113.7", 443))
+                ),
+                id="connect",
+            ),
+            pytest.param(
+                lambda: _core._handle_getaddrinfo(_core._config, (), ("prior.test", 443, 0, 0, 0)),
+                id="getaddrinfo",
+            ),
+            pytest.param(
+                lambda: _core._handle_dns_lookup(
+                    _core._config, (), "socket.gethostbyname", ("prior.test",)
+                ),
+                id="gethostbyname",
+            ),
+            pytest.param(
+                lambda: _core._fallback_resolve("203.0.113.7", 443), id="the search for a name"
+            ),
+            pytest.param(lambda: tethered.activate(allow=["new.test"]), id="activate"),
+            pytest.param(tethered.deactivate, id="deactivate"),
+        ],
+    )
+    def test_the_address_map(self, call):
+        _LockUser(call).is_interrupted_at(_core._ip_map_lock)
+        # activate() and deactivate() drop the names with their own two taken.
+        assert _core._lifecycle_lock.acquire(timeout=2)
+        _core._lifecycle_lock.release()
+        _assert_claim_is_free()
+
+    @pytest.mark.parametrize("call", ["activate", "deactivate", "the launch hook"])
+    def test_a_transition(self, call):
+        cfg = _core._config
+        if call == "the launch hook":
+            del os.environ[POLICY_VAR]  # so that the hook has a payload to put back
+        calls = {
+            "activate": lambda: tethered.activate(allow=["new.test"]),
+            "deactivate": tethered.deactivate,
+            "the launch hook": lambda: _core._handle_subprocess(cfg, "os.system", ("echo hi",)),
+        }
+        _LockUser(calls[call]).is_interrupted_at(_core._lifecycle_lock)
+        _assert_claim_is_free()
+        assert _core._config is cfg
+
+    def test_a_lock_that_was_held_before_stays_held(self):
+        """An inner call lets go of what it took, and of nothing else."""
+        lock = threading.RLock()
+
+        def fail() -> None:
+            raise _Arrived
+
+        with lock:
+            with pytest.raises(_Arrived):
+                _core._holding(lock, fail)
+            assert _core._holding(lock, sum, [1, 2]) == 3
+            assert lock._is_owned()
+        assert not lock._is_owned()
+        with pytest.raises(_Arrived):
+            _core._holding(lock, fail)
+        assert not lock._is_owned()
 
 
 # What a child process reports when an object that is finalized while Python
@@ -661,6 +795,15 @@ class TestActivationClaim:
         if call != "the launch hook":
             _assert_coherent()
 
+    def test_without_the_extension_the_stand_in_is_not_left_taken_either(self, monkeypatch):
+        stand_in = _core._UnsharedClaim()
+        monkeypatch.setattr(_core, "_c_guardian", None)
+        monkeypatch.setattr(_core, "_activation_claim", stand_in)
+        _LockUser(lambda: tethered.activate(allow=["new.test"])).is_interrupted_at(stand_in._lock)
+        assert _core._lifecycle_lock.acquire(timeout=2)
+        _core._lifecycle_lock.release()
+        assert _core._config is None
+
     def test_without_the_extension_a_lock_of_the_interpreters_own_stands_in(self):
         stand_in = _core._UnsharedClaim()
         took = threading.Event()
@@ -675,9 +818,17 @@ class TestActivationClaim:
             assert not took.wait(0.2)
         assert took.wait(30)
         thread.join(30)
-        # It keeps no count: nothing to report, nothing to give up.
+
+        # It says whether this thread has it, and gives up all of it or nothing.
         assert stand_in.held() == 0
         stand_in.restore(0)
+        stand_in.__enter__()
+        stand_in.__enter__()
+        assert stand_in.held() == 1
+        stand_in.restore(1)
+        assert stand_in.held() == 1
+        stand_in.restore(0)
+        assert stand_in.held() == 0
 
     def test_one_thread_cannot_give_up_what_another_holds(self):
         holding, release = threading.Event(), threading.Event()
@@ -999,6 +1150,7 @@ def _allow_list_publishing(length: int, *, locked: bool = False) -> list[str]:
 # Windows limits "NAME=value" to 32,767 characters.
 WINDOWS_VALUE_LIMIT = 32767 - len(POLICY_VAR) - 1
 on_windows = sys.platform == "win32"
+on_linux = sys.platform == "linux"
 
 PRIOR_STATES = ["nothing active", "unlocked policy", "locked policy"]
 
@@ -1019,7 +1171,7 @@ class TestOversizedPolicy:
         assert len(os.environ[POLICY_VAR]) == WINDOWS_VALUE_LIMIT
         _assert_coherent(secret)
 
-    @pytest.mark.skipif(not on_windows, reason="only Windows limits the size of a variable")
+    @pytest.mark.skipif(not on_windows, reason="only Windows refuses to set a long variable")
     @pytest.mark.parametrize("prior", PRIOR_STATES)
     @pytest.mark.parametrize("locked", [False, True], ids=["unlocked", "locked"])
     def test_payload_over_the_windows_limit_changes_nothing(self, prior, locked, capfd):
@@ -1041,6 +1193,92 @@ class TestOversizedPolicy:
         tethered.activate(allow=_allow_list_publishing(WINDOWS_VALUE_LIMIT + 1))
         assert len(os.environ[POLICY_VAR]) == WINDOWS_VALUE_LIMIT + 1
         _assert_coherent()
+
+    # Linux takes a variable of any size and starts no process with one of more
+    # than 32 memory pages ("NAME=value" and the NUL behind it): execve() fails
+    # with E2BIG.  The policy was active, and every launch of the process
+    # failed, the first of them long after activate().
+
+    def test_the_limit_of_this_system(self):
+        expected = os.sysconf("SC_PAGE_SIZE") * 32 if on_linux else None
+        assert expected == _core._ENV_STRING_LIMIT
+
+    @pytest.fixture
+    def policy_at_the_limit(self, monkeypatch):
+        """Make a policy's variable the longest a process could be started with, as on Linux.
+
+        The limit is a constant the guardian pins, so whatever is locked is
+        given up before the constant is put back.
+        """
+        secret = object()
+
+        def policy(*, over: int, locked: bool) -> tuple[list[str], object]:
+            size = 32000
+            allow = _allow_list_publishing(size + over, locked=locked)
+            limit = len(POLICY_VAR) + 1 + size + 1
+            monkeypatch.setattr(_core, "_ENV_STRING_LIMIT", limit)
+            return allow, secret
+
+        yield policy
+        tethered.deactivate(lock_token=secret)
+
+    @pytest.mark.parametrize("locked", [False, True], ids=["unlocked", "locked"])
+    def test_a_payload_at_the_limit_of_a_launch_activates(self, policy_at_the_limit, locked):
+        allow, secret = policy_at_the_limit(over=0, locked=locked)
+        tethered.activate(allow=allow, locked=locked, lock_token=secret)
+        assert len(f"{POLICY_VAR}={os.environ[POLICY_VAR]}") + 1 == _core._ENV_STRING_LIMIT
+        _assert_coherent(secret)
+
+    @pytest.mark.parametrize("prior", PRIOR_STATES)
+    @pytest.mark.parametrize("locked", [False, True], ids=["unlocked", "locked"])
+    def test_a_payload_over_the_limit_of_a_launch_changes_nothing(
+        self, policy_at_the_limit, prior, locked, capfd
+    ):
+        allow, secret = policy_at_the_limit(over=1, locked=locked)
+        limit = _core._ENV_STRING_LIMIT
+        _establish(prior, secret)
+        before = _observe(secret)
+
+        with pytest.raises(ValueError, match="Nothing was changed") as excinfo:
+            tethered.activate(allow=allow, locked=locked, lock_token=secret)
+
+        assert str(excinfo.value.__cause__) == (
+            f"it would take {limit + 1:,} bytes, and this system starts no process with an "
+            f"environment variable of more than {limit:,}"
+        )
+        assert _observe(secret) == before
+        _assert_coherent(secret)
+        assert "TAMPER DETECTED" not in capfd.readouterr().err
+
+    @pytest.mark.skipif(not on_linux, reason="only Linux limits one variable of a launch")
+    def test_the_longest_policy_reaches_a_child(self):
+        """The limit is the kernel's: a policy that fits starts programs and Python children."""
+        size = _core._ENV_STRING_LIMIT - len(POLICY_VAR) - 2
+        allow = _allow_list_publishing(size)
+        tethered.activate(allow=allow)
+        assert len(os.environ[POLICY_VAR]) == size
+        script = "import tethered._core as c; print(len(c._config._serialized_payload))"
+        child = subprocess.run(  # nosec B603
+            [sys.executable, "-c", script], capture_output=True, text=True, timeout=120, check=True
+        )
+        assert child.stdout.strip() == str(size)
+        # One character more, put there without asking activate().
+        os.environ[POLICY_VAR] += " "
+        env = dict(os.environ)
+        tethered.deactivate()
+        with pytest.raises(OSError, match="Argument list too long"):
+            subprocess.run([sys.executable, "-S", "-c", "pass"], env=env, timeout=30)  # nosec B603
+
+    def test_a_child_takes_whatever_policy_reached_it(self, policy_at_the_limit):
+        """The check is for the process that publishes: the bootstrap repeats what it was given."""
+        allow, _secret = policy_at_the_limit(over=0, locked=False)
+        tethered.activate(allow=allow)
+        payload = os.environ[POLICY_VAR]
+        tethered.deactivate()
+        os.environ[POLICY_VAR] = payload
+        _autoactivate._autoactivate_from_env()
+        assert _core._config is not None
+        assert _core._config._serialized_payload == payload
 
     @pytest.mark.parametrize("prior", PRIOR_STATES)
     @pytest.mark.parametrize("locked", [False, True], ids=["unlocked", "locked"])
@@ -1117,8 +1355,7 @@ def _private_namespace() -> dict[str, object]:
     module: the guardian binds and checks ``_config`` in whatever
     namespace it is handed.
     """
-    names = ("EgressBlocked", "SubprocessBlocked", "_in_hook")
-    names += ("_handle_getaddrinfo", "_fallback_resolve")
+    names = ("EgressBlocked", "SubprocessBlocked", "_lookup_addresses")
     namespace = {name: vars(_core)[name] for name in names}
     namespace["_config"] = None
     return namespace
@@ -1208,9 +1445,7 @@ class TestGuardianCommit:
         finally:
             guardian.deactivate(secret)
 
-    @pytest.mark.parametrize(
-        "missing", ["EgressBlocked", "SubprocessBlocked", "_in_hook", "_fallback_resolve"]
-    )
+    @pytest.mark.parametrize("missing", ["EgressBlocked", "SubprocessBlocked", "_lookup_addresses"])
     def test_activation_needs_what_it_reads_from_the_namespace(self, missing):
         namespace = _private_namespace()
         del namespace[missing]
@@ -1219,10 +1454,10 @@ class TestGuardianCommit:
         assert guardian.is_active() is False
         assert namespace["_config"] is None
 
-    def test_resolver_callers_must_be_functions(self):
+    def test_the_caller_of_the_resolver_must_be_a_function(self):
         namespace = _private_namespace()
-        namespace["_handle_getaddrinfo"] = len
-        with pytest.raises(TypeError, match="_handle_getaddrinfo"):
+        namespace["_lookup_addresses"] = len
+        with pytest.raises(TypeError, match="_lookup_addresses"):
             guardian.activate(namespace, object(), object(), [])
         assert guardian.is_active() is False
 
@@ -1423,7 +1658,7 @@ report.update(
     published=_core._CHILD_POLICY_ENV in os.environ,
     locked=guardian is not None and guardian.is_active(),
     scopes=len(_core._scopes.get()),
-    active_scope_count=_core._active_scope_count,
+    active_scopes=len(_core._active_scopes),
 )
 print(json.dumps(report))
 """
@@ -1457,6 +1692,16 @@ class TestHookInstallation:
         assert hooks.hooks == [_core._audit_hook]
         assert hooks.attempts == 1
         assert _core._hook_installed is True
+
+    def test_a_thread_that_waited_for_another_adds_no_second_one(self, monkeypatch):
+        hooks = _HookList(monkeypatch)
+        with _core._state_lock:
+            thread, done, errors = _in_a_thread(_core._install_hook)
+            assert not done.wait(0.2)
+            _core._add_hook()  # what this thread is here for
+        thread.join(30)
+        assert errors == []
+        assert hooks.hooks == [_core._audit_hook]
 
     def test_refused_installation_raises(self, monkeypatch):
         hooks = _HookList(monkeypatch, refuse=True)
@@ -1533,15 +1778,15 @@ class TestHookInstallation:
 
         assert ran == []
         assert _core._scopes.get() == ()
-        assert _core._active_scope_count == 0
+        assert len(_core._active_scopes) == 0
 
         # The instance was never entered, so it can be once the hook is accepted.
         hooks.refuse = False
         with guarded:
             assert _core._scopes.get() == (guarded._scope_cfg,)
-            assert _core._active_scope_count == 1
+            assert len(_core._active_scopes) == 1
         assert _core._scopes.get() == ()
-        assert _core._active_scope_count == 0
+        assert len(_core._active_scopes) == 0
 
     def test_decorated_function_does_not_run_unprotected(self, monkeypatch):
         _HookList(monkeypatch, refuse=True)
@@ -1556,7 +1801,7 @@ class TestHookInstallation:
 
         assert ran == []
         assert _core._scopes.get() == ()
-        assert _core._active_scope_count == 0
+        assert len(_core._active_scopes) == 0
 
     @pytest.mark.asyncio
     async def test_decorated_coroutine_does_not_run_unprotected(self, monkeypatch):
@@ -1572,7 +1817,7 @@ class TestHookInstallation:
 
         assert ran == []
         assert _core._scopes.get() == ()
-        assert _core._active_scope_count == 0
+        assert len(_core._active_scopes) == 0
 
     @pytest.mark.parametrize("how", ["activate", "locked activate", "scope"])
     def test_in_a_process_whose_hook_refuses_new_hooks(self, how):
@@ -1596,7 +1841,7 @@ class TestHookInstallation:
             "published": False,
             "locked": False,
             "scopes": 0,
-            "active_scope_count": 0,
+            "active_scopes": 0,
         }
 
 
@@ -1635,7 +1880,7 @@ os._exit(0)
 # The same in a process that has only entered a scope: the fork handler is
 # registered there too, without the C extension.
 _FORK_AFTER_A_SCOPE = """
-import os, signal, sys, threading
+import os, signal, socket, sys, threading
 import tethered
 import tethered._core as core
 
@@ -1646,7 +1891,7 @@ held = threading.Event()
 
 def hold():
     core._state_lock.acquire()
-    core._scope_count_lock.acquire()
+    core._ip_map_lock.acquire()
     held.set()
     threading.Event().wait()
 
@@ -1657,8 +1902,10 @@ pid = os.fork()
 if pid == 0:
     signal.alarm(20)
     try:
-        with tethered.scope(allow=["*.example.com"]):  # needs both locks
-            pass
+        with tethered.scope(allow=["*.example.com"]):
+            socket.getaddrinfo("localhost", 80)  # needs _ip_map_lock
+        core._hook_installed = False
+        core._install_hook()  # needs _state_lock
     except BaseException:
         os._exit(3)
     os._exit(4 if "tethered._guardian" in sys.modules else 0)
@@ -1703,7 +1950,7 @@ class TestLocksAfterFork:
             done.set()
             thread.join(10)
 
-    @pytest.mark.parametrize("name", ["_state_lock", "_ip_map_lock", "_scope_count_lock"])
+    @pytest.mark.parametrize("name", ["_state_lock", "_lifecycle_lock", "_ip_map_lock"])
     def test_a_lock_another_thread_held_is_free_again(self, name):
         lock = getattr(_core, name)
         with self._held_by_another_thread(lock):
@@ -1713,20 +1960,15 @@ class TestLocksAfterFork:
             assert lock.acquire(blocking=False) is True
             lock.release()
 
-    def test_the_lifecycle_lock_another_thread_held_is_free_again(self):
-        with self._held_by_another_thread(_core._lifecycle_lock):
-            assert _core._lifecycle_lock.acquire(blocking=False) is False
+    @pytest.mark.parametrize("name", ["_state_lock", "_lifecycle_lock", "_ip_map_lock"])
+    def test_a_lock_the_forking_thread_holds_stays_its_own(self, name):
+        lock = getattr(_core, name)
+        with lock:
             _core._reinit_locks_after_fork()
-            assert _core._lifecycle_lock.acquire(blocking=False) is True
-            _core._lifecycle_lock.release()
-
-    def test_a_lifecycle_lock_the_forking_thread_holds_stays_its_own(self):
-        with _core._lifecycle_lock:
-            _core._reinit_locks_after_fork()
-            assert _core._lifecycle_lock._is_owned()
+            assert lock._is_owned()
         # ... and was released by the with: taking it again from here works.
-        assert _core._lifecycle_lock.acquire(blocking=False) is True
-        _core._lifecycle_lock.release()
+        assert lock.acquire(blocking=False) is True
+        lock.release()
 
     def test_the_stand_in_claim_is_reset_too(self, monkeypatch):
         """Without the C extension the claim is a lock of this module's own."""

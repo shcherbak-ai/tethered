@@ -15,6 +15,7 @@ import pytest
 import tethered
 import tethered._autoactivate as _autoactivate
 import tethered._core as _core
+import tethered._policy as _policy
 from tethered._core import (
     _CHILD_POLICY_ENV,
     _build_child_policy_payload,
@@ -1236,6 +1237,84 @@ _JOINED_POLICY = {
     "fail_closed": True,
     "external_subprocess_policy": "block",
 }
+
+
+class TestInheritedRulesAreNotReportedAgain:
+    """The warnings about a rule's form are for whoever wrote it.
+
+    The interpreter in which the policy or the scope was made has given them.
+    Every child of it gave them once more, a pool of workers one for each.
+    """
+
+    # An address-shaped wildcard, and a rule that matches nothing.
+    RULES = ("10.*:443", "api.example.com/v1")
+
+    @pytest.fixture(autouse=True)
+    def _nothing_reported_yet(self, monkeypatch):
+        monkeypatch.setattr(_policy, "_WARNED_RULES", set())
+
+    @staticmethod
+    def _about_rules(caplog) -> list[str]:
+        return [text for text in caplog.messages if "allow rule" in text]
+
+    @pytest.mark.parametrize("fail_closed", [False, True])
+    def test_the_bootstrap_says_nothing_about_them(self, fail_closed, monkeypatch, caplog):
+        scope = {"allow": ["192.168.*"], "allow_localhost": True, "log_only": False}
+        scope["label"] = "lib"
+        payload = _payload(allow=list(self.RULES), scopes=[scope], fail_closed=fail_closed)
+        monkeypatch.setenv(_CHILD_POLICY_ENV, payload)
+        _autoactivate._autoactivate_from_env()
+        assert _core._config.policy.is_allowed("10.1.2.3", 443)
+        assert _core._scopes.get()[0].label == "lib"
+        assert self._about_rules(caplog) == []
+
+    def test_nor_does_the_application_when_it_asks_for_the_same(self, monkeypatch, caplog):
+        """Its start-up code runs in the child too; a rule of the child's own is reported."""
+        monkeypatch.setenv(_CHILD_POLICY_ENV, _payload(allow=list(self.RULES)))
+        _autoactivate._autoactivate_from_env()
+        tethered.activate(allow=list(self.RULES))
+        assert self._about_rules(caplog) == []
+        tethered.activate(allow=[*self.RULES, "172.16.*"])
+        (message,) = self._about_rules(caplog)
+        assert "'172.16.*'" in message
+
+    def test_a_bootstrap_that_fails_leaves_the_warnings_on(self, monkeypatch, caplog):
+        payload = _payload(allow=list(self.RULES), locked="yes")
+        monkeypatch.setenv(_CHILD_POLICY_ENV, payload)
+        with pytest.raises(SystemExit):
+            _autoactivate._autoactivate_from_env()
+        AllowPolicy(["10.*:443"])
+        assert len(self._about_rules(caplog)) == 1
+
+    @pytest.mark.skipif(_core._c_guardian is None, reason="C guardian extension not available")
+    @pytest.mark.parametrize("refusal", [None, "too late"], ids=["joined", "refused"])
+    def test_an_interpreter_that_joins_a_lock(self, refusal, monkeypatch, caplog):
+        payload = _locked_payload_of(allow=list(self.RULES))
+        assert len(self._about_rules(caplog)) == 2  # the one that takes the lock says it
+        caplog.clear()
+        monkeypatch.setattr(_policy, "_WARNED_RULES", set())
+        monkeypatch.setattr(_core, "_c_guardian", _LockHeldElsewhere(payload, refusal=refusal))
+        monkeypatch.setattr(_autoactivate, "_in_subinterpreter", lambda: True)
+        monkeypatch.setenv(_CHILD_POLICY_ENV, payload)
+        _autoactivate._autoactivate_from_env()
+        assert _core._config.policy.is_allowed("10.1.2.3", 443)
+        assert self._about_rules(caplog) == []
+
+    def test_a_real_child(self):
+        tethered.activate(allow=list(self.RULES))
+        child = "import tethered; tethered.activate(allow=['10.*:443', '172.16.*']); print('ran')"
+        with tethered.scope(allow=["192.168.*"]):
+            result = subprocess.run(  # nosec B603
+                [sys.executable, "-c", child],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=True,
+            )
+        assert result.stdout.strip() == "ran"
+        reported = [line for line in result.stderr.splitlines() if "allow rule" in line]
+        assert len(reported) == 1, result.stderr
+        assert "'172.16.*'" in reported[0]
 
 
 @pytest.mark.skipif(_core._c_guardian is None, reason="C guardian extension not available")

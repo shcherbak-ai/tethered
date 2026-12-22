@@ -9,24 +9,27 @@ import functools
 import importlib.util
 import inspect
 import ipaddress
+import itertools
 import json
 import logging
 import operator
 import os
+import re
 import reprlib
 import socket
 import sys
 import threading
 import types
+import weakref
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator
+    from collections.abc import Callable, Iterable, Iterator, Sequence
 
     from tethered._guardian import _ActivationClaim
 
-from tethered._policy import AllowPolicy, _could_be_ip, _normalize_host
+from tethered._policy import AllowPolicy, _could_be_ip, _normalize_host, _strip_scope_id
 
 # The C guardian (locked mode, the activation claim).  ``import tethered``
 # does not load it: _load_guardian() does, at the start of activate(),
@@ -34,7 +37,97 @@ from tethered._policy import AllowPolicy, _could_be_ip, _normalize_host
 # extension cannot be imported.
 _c_guardian = None
 
-logger = logging.getLogger("tethered")
+# The log call of tethered's that this context is inside of: a list that holds
+# one item while the call runs and is empty from then on (see _Log).
+_log_call: contextvars.ContextVar[Sequence[bool]] = contextvars.ContextVar(
+    "tethered_log_call", default=()
+)
+
+# The code of logging.Handler.handle(), through which the logging module gives
+# a handler its record, in whichever thread that is (a Handler subclass of its
+# own making may do without).  Taken at import; None if what is there then has
+# no code object.
+_HANDLER_HANDLE_CODE = getattr(logging.Handler.handle, "__code__", None)
+
+
+def _handles_own_record() -> bool:
+    """Return True if this thread is inside a log handler that is at work on a line of tethered's.
+
+    For a handler that does its work after the log call has returned, where
+    nothing in the context tells of it: one behind a ``QueueHandler`` runs in
+    the thread of a ``QueueListener``, one behind a ``MemoryHandler`` when the
+    buffer is emptied.  What the thread is doing is read off its stack: a
+    frame of ``Handler.handle()`` with a record of the ``tethered`` logger.
+    Under gevent and eventlet a greenlet has a stack of its own, so the others
+    of its thread are not inside anything.
+
+    Asked only when a line is about to be logged.
+    """
+    frame: types.FrameType | None = sys._getframe(1)
+    while frame is not None:
+        if frame.f_code is _HANDLER_HANDLE_CODE:
+            record = frame.f_locals.get("record")
+            if isinstance(record, logging.LogRecord) and record.name == "tethered":
+                return True
+        frame = frame.f_back
+    return False
+
+
+class _Log(logging.LoggerAdapter):
+    """The ``"tethered"`` logger, without the lines that its own lines bring about.
+
+    A log handler runs inside the call that logs.  One that sends its records
+    over the network connects somewhere in there, and where the policy does
+    not allow that place, the refusal is logged, which calls the handler
+    again, and so on up to the recursion limit.  So what tethered would log
+    while a log call of its own is still running is left out.  Only the line
+    is: the connection is refused or, log-only, let through, and
+    ``on_blocked`` is called, as anywhere else.
+
+    Which call is running is a matter of the context, not of the thread:
+    under gevent and eventlet the other greenlets of the thread run while the
+    handler waits for its connection, and what they are refused is logged.  A
+    context that was copied meanwhile (a task or a timer the handler
+    creates) carries the list, and with it no more than whether that call is
+    still running.
+
+    A handler that is given the record later, in another thread, has nothing
+    of that context.  Its connection would be one more line for it to send,
+    and that one another, for as long as the process runs, so a line is left
+    out there too, by what is on the stack (:func:`_handles_own_record`).
+
+    ``once=True`` is for what is said once per process.  It cannot repeat
+    itself, and would be lost if it were left out here.
+    """
+
+    def log(
+        self,
+        level: int,
+        msg: object,
+        *args: object,
+        stacklevel: int = 1,
+        once: object = False,
+        **kwargs: Any,
+    ) -> None:
+        outer = _log_call.get()
+        if not once and (outer or not self.logger.isEnabledFor(level) or _handles_own_record()):
+            return
+        call = [True]
+        try:
+            _log_call.set(call)
+            # (One frame more, so that a record names the function that logs.)
+            self.logger.log(level, msg, *args, stacklevel=stacklevel + 1, **kwargs)
+        finally:
+            call.clear()
+            _log_call.set(outer)
+
+    def debug(self, msg: object, *args: object, **kwargs: Any) -> None:
+        # Asked first: every scope is entered and left with a debug line.
+        if self.logger.isEnabledFor(logging.DEBUG):
+            self.log(logging.DEBUG, msg, *args, stacklevel=2, **kwargs)
+
+
+logger = _Log(logging.getLogger("tethered"))
 
 # Maximum number of IP -> hostname entries to retain.
 _IP_MAP_MAX_SIZE = 4096
@@ -273,12 +366,11 @@ class _Config:
     # ``{"global": {<global fields>}, "scopes": []}``.  Per-launch payloads
     # injected by the subprocess audit hook share the same shape with a
     # populated ``scopes`` list.  Integrity-snapshotted via _Config.__slots__.
+    # What a launch environment carries is compared with this text, its
+    # ``global`` half on canonical JSON (see _classify_payload); the
+    # ``scopes`` half is not compared, because scopes can only narrow within
+    # the parent's global ceiling.
     _serialized_payload: str = field(default="", repr=False)
-    # Canonical inner ``global`` dict — the integrity-anchored half of the
-    # env payload.  Locked mode compares ``parsed["global"]`` of the launch
-    # env against this dict.  The ``scopes`` half is not byte-checked because
-    # scopes can only narrow within the parent's global ceiling.
-    _global_payload_dict: dict[str, Any] = field(default_factory=dict, repr=False)
     # Absolute path of the tethered.pth file that performs auto-activation in
     # spawn-mode children.  Cached at activate() time so the locked-mode FS
     # hook can refuse Python-level deletion or overwrite of this exact path.
@@ -303,14 +395,19 @@ class _Config:
     _local_hostname: str = field(default="", repr=False)
 
 
-@dataclass(frozen=True, slots=True)
-class _ScopeConfig:
-    """Immutable configuration for a single scope() context."""
+class _ScopeConfig(NamedTuple):
+    """Immutable configuration for a single scope() context, and its entry on the scope stack.
+
+    An entry is found again by identity when its scope is left
+    (:func:`_pop_scope`), so no two entries may be the same object: a
+    decorated function pushes a copy of its own for every call, which has to
+    be cheap to make.
+    """
 
     policy: AllowPolicy
     log_only: bool = False
     fail_closed: bool = False
-    on_blocked: Callable[[str, int | None], None] | None = field(default=None, repr=False)
+    on_blocked: Callable[[str, int | None], None] | None = None
     label: str = ""
     # Optional whitespace-normalized actionable guidance attached to any
     # ``EgressBlocked`` raised while this scope is on the stack and is the
@@ -325,8 +422,50 @@ class _ScopeConfig:
 # ── Module-level state ──────────────────────────────────────────────
 # The audit hook is installed once. activate()/deactivate() swap the config.
 
+# Taking a lock.  Nothing in this module does it with a bare ``with``:
+# Python 3.14 raises a pending exception (what a signal handler raises, one
+# set from another thread) after ``__enter__`` has returned and before the
+# block is entered, and then never calls ``__exit__``.  The lock would stay
+# with this thread, and every other thread that needs it would wait for ever.
+# _holding() takes one for the length of a call and leaves it as it found it.
+# (The same is written out where the ``with`` takes the activation claim as
+# well, see _activation_claim, and in _handle_connect, which every connection
+# goes through.)
+#
+# What says whether a lock was taken is the lock: a flag set after
+# ``acquire()`` could be missed by the same exception.  That needs re-entrant
+# locks, which know their owner, and a signal handler needs them too: it runs
+# on the thread it interrupts, inside a block that holds the lock, and what
+# it connects to, or a scope it enters, takes the lock again.
+#
+# ``_is_owned`` is private to the lock types and absent from their stubs, which
+# is why the locks are ``Any`` to the type checker.
+
+
+def _let_go(lock: Any) -> None:
+    """Release ``lock``, a re-entrant one, as often as this thread still holds it."""
+    while lock._is_owned():
+        lock.release()
+
+
+def _holding(lock: Any, call: Callable[..., Any], *args: Any) -> Any:
+    """Return ``call(*args)``, made with ``lock`` held.
+
+    The lock is free afterwards whatever arrives in between, unless this
+    thread held it before: then it is the outer call that lets go of it, as
+    often as it was taken.
+    """
+    owned = lock._is_owned()
+    try:
+        with lock:
+            return call(*args)
+    finally:
+        if not owned:
+            _let_go(lock)
+
+
 # Guards the one-time installation of the audit hook (_install_hook()).
-_state_lock = threading.Lock()
+_state_lock: Any = threading.RLock()
 
 # Serializes activate() and deactivate() from start to finish, so that the
 # config, the C guardian's state, the installed hook and the child-policy
@@ -334,9 +473,9 @@ _state_lock = threading.Lock()
 # when either call returns.  Re-entrant: the environment writes made inside
 # a transition raise audit events that re-enter the hook on the same thread.
 # The launch hook takes it as well, for the one write it makes itself
-# (_reassert_policy_env).  (_state_lock is not re-entrant; it is never held
-# while this lock is being acquired.)
-_lifecycle_lock = threading.RLock()
+# (_reassert_policy_env).  (_state_lock is never held while this lock is
+# being acquired.)
+_lifecycle_lock: Any = threading.RLock()
 
 
 class _UnsharedClaim:
@@ -344,15 +483,15 @@ class _UnsharedClaim:
 
     No policy can be locked then, and there is nowhere to keep a claim that
     the other interpreters of the process would see.  This one makes the
-    threads of its own interpreter take turns and nothing more: it keeps no
-    count for ``held()`` / ``restore()``, so a ``with`` on it is as safe as
-    a ``with`` on any lock.
+    threads of its own interpreter take turns and nothing more.  It does not
+    count how often it was taken: ``held()`` says whether this thread has it,
+    and ``restore()`` gives up all of it if the thread did not have it before.
     """
 
     __slots__ = ("_lock",)
 
     def __init__(self) -> None:
-        self._lock = threading.RLock()
+        self._lock: Any = threading.RLock()
 
     def __enter__(self) -> None:
         self._lock.acquire()
@@ -361,10 +500,11 @@ class _UnsharedClaim:
         self._lock.release()
 
     def held(self) -> int:
-        return 0
+        return int(self._lock._is_owned())
 
     def restore(self, held: int) -> None:
-        pass
+        if not held:
+            _let_go(self._lock)
 
 
 # What _lifecycle_lock is within one interpreter, this is across all the
@@ -383,19 +523,17 @@ class _UnsharedClaim:
 #
 # A claim that is never given up stops every later transition in every
 # interpreter, so each use is a ``with`` inside a ``try`` whose ``finally``
-# gives up whatever the thread holds beyond what it held before:
+# gives up whatever the thread holds beyond what it held before, of the claim
+# and of the lock (the ``with`` alone is not enough: see _holding()):
 #
-#     held = _activation_claim.held()
+#     held, owned = _activation_claim.held(), _lifecycle_lock._is_owned()
 #     try:
 #         with _lifecycle_lock, _activation_claim:
 #             ...
 #     finally:
 #         _activation_claim.restore(held)
-#
-# The ``with`` alone is not enough on every version.  Python 3.14 raises a
-# pending exception (a KeyboardInterrupt, one set from another thread)
-# after ``__enter__`` has returned and before the block is entered, and
-# then never calls ``__exit__``.
+#         if not owned:
+#             _let_go(_lifecycle_lock)
 #
 # _load_guardian() binds the guardian's claim here at the start of
 # activate(), deactivate() and the startup bootstrap, so before any policy
@@ -429,11 +567,18 @@ _TAMPERED_POLICY_MSG = (
 # is allowed if any of those names, or the raw IP, is allowed.
 # OrderedDict for LRU eviction: move_to_end() on access, popitem(last=False) to evict.
 _ip_to_hostname: collections.OrderedDict[str, tuple[str, ...]] = collections.OrderedDict()
-_ip_map_lock = threading.Lock()
+# Held by whoever reads or writes either map below.  Re-entrant: a signal
+# handler runs on the thread it interrupts, inside code that holds this lock
+# too, and what it connects to or looks up needs the lock again.  So it does
+# not keep such a handler out, and an entry can be gone from one step to the
+# next.
+_ip_map_lock: Any = threading.RLock()
 
-# Recently-allowed hostnames (lookups that the global policy and every
-# enforcing scope let through).  Used by ``_fallback_resolve`` to repair the
-# IP -> hostname map on a connect-time miss caused by DNS divergence —
+# Recently-allowed hostnames: lookups that the global policy and every
+# enforcing scope let through, unless a log-only global policy refuses the
+# name and no scope can need it (``_a_scope_may_allow``).  Used by
+# ``_fallback_resolve`` to repair the IP -> hostname map on a connect-time
+# miss caused by DNS divergence —
 # tethered's audit-time getaddrinfo and CPython's original getaddrinfo
 # are independent queries; under load-balanced services with short TTLs
 # (Microsoft Entra ID, M365, large CDNs) and gevent threadpool latency,
@@ -443,21 +588,52 @@ _ip_map_lock = threading.Lock()
 _ALLOWED_HOSTNAMES_MAX_SIZE = 512
 _allowed_hostnames: collections.OrderedDict[str, None] = collections.OrderedDict()
 
-# Per-context reentrancy guard (faster than threading.local, async-safe)
-_in_hook: contextvars.ContextVar[bool] = contextvars.ContextVar("tethered_in_hook", default=False)
+
+class _OwnLookup(str):
+    """The host name of one lookup that tethered makes for itself.
+
+    ``_lookup_addresses`` makes one of these for each call of the resolver.
+    The resolver raises ``socket.getaddrinfo`` with the object it was given,
+    and that is how the audit hook knows the event for its own
+    (:func:`_is_own_lookup`): by the object, not by a flag that says "inside
+    tethered" for a thread or a context.  Other code can run on the thread
+    before the event arrives (a signal handler, inside the codec a host is
+    encoded with), and what it does, or what a task it creates does later,
+    carries another object or none.
+    """
+
+    pending = False
+
+
+# The lookup that tethered is making in this thread (``current``, an
+# ``_OwnLookup``), for a resolver that hands on another object than it was
+# given: ``_socket.getaddrinfo`` behind a wrapper that copies the host.  Its
+# event is then known by the name it carries (see _handle_getaddrinfo).
+# Judged as a lookup of the application's, it would be allowed and looked up
+# by tethered again, through the same wrapper, until the recursion limit.
+#
+# This does not say "inside tethered" either.  It lets one event pass, in
+# this thread, for the very name that is being looked up, and only while
+# :func:`_is_own_lookup` says of the noted object that its event is still to
+# come.  A task created meanwhile runs later and takes nothing with it, and
+# all that code running in between could have of it is a lookup of the name
+# tethered is looking up at that moment.
+_thread_lookup = threading.local()
+
 
 # Per-context scope stack (tuple for immutability; typical depth 0-3)
 _scopes: contextvars.ContextVar[tuple[_ScopeConfig, ...]] = contextvars.ContextVar(
     "tethered_scopes", default=()
 )
 
-# Number of scope entries currently active anywhere in the process, over all
-# contexts.  A scope stack is context-local, so code running in another thread
-# cannot see it; this count is how the audit hook knows that a lookup made in a
-# context without scopes may still be on a scope's behalf (see _audit_hook).
-# Written only through ``_adjust_scope_count``; read without the lock.
-_active_scope_count: int = 0
-_scope_count_lock = threading.Lock()
+# Holds one item for every scope entry that is active anywhere in the process,
+# over all contexts.  A scope stack is context-local, so code running in
+# another thread cannot see it; this is how the audit hook knows that a lookup
+# made in a context without scopes may still be on a scope's behalf (see
+# _audit_hook).  A deque and not a number behind a lock: threads may append and
+# pop as they like, and a signal handler that enters a scope has no lock to
+# wait for that the code it interrupted holds.
+_active_scopes: collections.deque[None] = collections.deque()
 
 
 # os.register_at_fork where a process can fork, None elsewhere:
@@ -478,29 +654,23 @@ if _REGISTER_AT_FORK is not None:  # pragma: no cover — POSIX only
         in a forked child for the same reason.)  ``_at_fork_reinit`` resets
         a lock in place, which is what ``logging`` and ``threading`` do with
         their own: the objects stay the ones the guardian has pinned.  A
-        re-entrant lock that the forking thread itself holds is left alone,
-        since its owner is alive and will release it.
+        lock that the forking thread itself holds is left alone, since its
+        owner is alive and will release it.
 
         What the locks guard is left as the other thread had it.  That is
-        safe here: the address map and the scope count are changed in single
-        steps, and a transition that was under way in the parent is one the
-        child either sees committed or does not see at all (the commit is
-        one assignment).
+        safe here: the address map is changed in single steps, and a
+        transition that was under way in the parent is one the child either
+        sees committed or does not see at all (the commit is one assignment).
 
         Defined only where a process can fork: locks have no
         ``_at_fork_reinit`` elsewhere.  Registered by :func:`_watch_forks`.
         Coverage is not counted for it (the figure is taken on every
         platform); ``TestLocksAfterFork`` tests it wherever it exists.
         """
-        # Both methods are private to the lock types and absent from their
-        # stubs, hence called by name.
-        reinit = operator.methodcaller("_at_fork_reinit")
-        is_owned = operator.methodcaller("_is_owned")
-        for lock in (_state_lock, _ip_map_lock, _scope_count_lock):
-            reinit(lock)
-        for rlock in (_lifecycle_lock, getattr(_activation_claim, "_lock", None)):
-            if rlock is not None and not is_owned(rlock):
-                reinit(rlock)
+        claim = getattr(_activation_claim, "_lock", None)
+        for lock in (_state_lock, _lifecycle_lock, _ip_map_lock, claim):
+            if lock is not None and not lock._is_owned():
+                lock._at_fork_reinit()
 
 
 # True until _watch_forks() has registered the fork handler.
@@ -515,9 +685,9 @@ def _watch_forks() -> None:
     every route to them goes through first: :func:`_load_guardian`, which
     ``activate()``, ``deactivate()`` and the startup bootstrap call before
     they take ``_lifecycle_lock``, the claim or ``_ip_map_lock``, and
-    :func:`_install_hook`, which a ``scope()`` takes ``_state_lock`` in and
-    calls before ``_scope_count_lock``.  The audit hook, which takes
-    ``_ip_map_lock``, is installed by ``_install_hook``.
+    :func:`_install_hook`, in which a ``scope()`` takes ``_state_lock``.  The
+    audit hook, which takes ``_ip_map_lock``, is installed by
+    ``_install_hook``.
 
     Callers ask ``_fork_handler_pending`` first.  It is cleared after the
     registration, so that an exception between the two leaves the
@@ -580,46 +750,73 @@ def _load_guardian() -> None:
     _guardian_load_pending = False
 
 
-def _adjust_scope_count(delta: int) -> None:
-    """Add ``delta`` to the process-wide count of active scope entries."""
-    global _active_scope_count
-    with _scope_count_lock:
-        _active_scope_count = max(0, _active_scope_count + delta)
+def _push_scope(entry: _ScopeConfig) -> None:
+    """Push ``entry`` onto the current context's scope stack.
+
+    An exception can arrive anywhere, here included (a signal handler that
+    raises), and an entry that is never popped restricts its context for
+    good.  So every caller pushes inside the ``try`` that pops, and pops
+    whether or not this returned (:func:`_pop_scope`).
+
+    The two steps go together: what arrives once the stack is set still
+    finds the entry counted.
+    """
+    stack = (*_scopes.get(), entry)
+    try:
+        _scopes.set(stack)
+    finally:
+        _active_scopes.append(None)
 
 
-def _push_scope(scope_cfg: _ScopeConfig) -> None:
-    """Push ``scope_cfg`` onto the current context's scope stack."""
-    _scopes.set((*_scopes.get(), scope_cfg))
-    _adjust_scope_count(1)
+def _pop_scope(entry: _ScopeConfig, *, entered: bool = True) -> None:
+    """Remove ``entry`` from the current context's scope stack.
 
+    Removes this very entry, by identity, and leaves every other one in
+    place.  Restoring a snapshot taken at entry (``ContextVar.reset``) is
+    wrong as soon as scopes exit out of order, which a generator suspended
+    inside ``with scope():`` makes ordinary: the restore would drop scopes
+    entered since and resurrect ones already gone.
 
-def _pop_scope(scope_cfg: _ScopeConfig) -> None:
-    """Remove ``scope_cfg`` from the current context's scope stack.
+    ``entered`` is ``False`` where ``entry`` need not be there: its push may
+    not have completed, or an earlier call of this one has removed it.  An
+    exception can arrive in here as well, before the stack is set, so every
+    caller has this pattern, in which one that does arrive finds the entry
+    gone in the end::
 
-    Removes this scope's own entry — its last occurrence, by identity — and
-    leaves every other entry in place.  Restoring a snapshot taken at entry
-    (``ContextVar.reset``) is wrong as soon as scopes exit out of order, which
-    a generator suspended inside ``with scope():`` makes ordinary: the
-    restore would drop scopes entered since and resurrect ones already gone.
+        try:
+            _pop_scope(entry, entered=entered)
+        except BaseException:
+            _pop_scope(entry, entered=False)
+            raise
+
+    It is written out at each place because a function around it would have
+    a first instruction of its own for the exception to arrive at.
     """
     stack = _scopes.get()
     for index in range(len(stack) - 1, -1, -1):
-        if stack[index] is scope_cfg:
-            _scopes.set(stack[:index] + stack[index + 1 :])
-            break
-    else:
-        # Exited in a different context from the one that entered it (a
-        # generator stepped in several contexts, an async generator closed
-        # by the event loop).  There is nothing to remove here: the entry
-        # stays with the context that holds it, which is the only place the
-        # scope was ever enforced.
-        logger.warning(
-            "tethered: %s was exited in a context that did not enter it; a scope is "
-            "enforced only in the context that entered it, so code run elsewhere "
-            "inside its block (e.g. a generator stepped across contexts) was not covered",
-            scope_cfg.label,
-        )
-    _adjust_scope_count(-1)
+        if stack[index] is entry:
+            rest = stack[:index] + stack[index + 1 :]
+            try:
+                _scopes.set(rest)
+            finally:
+                if _active_scopes:
+                    _active_scopes.pop()
+            return
+    if not entered:
+        return
+    # Exited in a different context from the one that entered it (a generator
+    # stepped in several contexts, an async generator closed by the event
+    # loop).  There is nothing to remove here: the entry stays with the
+    # context that holds it, which is the only place the scope was ever
+    # enforced.
+    if _active_scopes:
+        _active_scopes.pop()
+    logger.warning(
+        "tethered: %s was exited in a context that did not enter it; a scope is "
+        "enforced only in the context that entered it, so code run elsewhere "
+        "inside its block (e.g. a generator stepped across contexts) was not covered",
+        entry.label,
+    )
 
 
 def _validate_allow(allow: object) -> None:
@@ -941,7 +1138,9 @@ _PTH_FS_EVENTS = frozenset(
 
 
 def _is_ip(host: str) -> bool:
-    """Check if a string is an IP address."""
+    """Check if a string is an IP address, with a scope ID or without."""
+    if "%" in host:
+        host = _strip_scope_id(host)
     if not _could_be_ip(host):
         return False
     try:
@@ -959,10 +1158,10 @@ def _canonical_ip(host: str) -> str | None:
     no scope ID (``fe80::1%eth0`` -> ``fe80::1``), and IPv4-mapped IPv6 as the
     IPv4 address (``::ffff:192.0.2.1`` -> ``192.0.2.1``).
     """
+    if "%" in host:
+        host = _strip_scope_id(host)
     if not _could_be_ip(host):
         return None
-    if "%" in host:
-        host = host.partition("%")[0]
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
@@ -976,6 +1175,24 @@ def _canonical_ip(host: str) -> str | None:
     return str(ip if mapped is None else mapped)
 
 
+def _remember(
+    entries: collections.OrderedDict[str, Any], key: str, value: Any, max_size: int
+) -> None:
+    """Set ``entries[key]`` as the most recently used entry; drop the oldest beyond ``max_size``.
+
+    Caller must hold ``_ip_map_lock``.  A ``KeyError`` means that a signal
+    handler ran between two of these steps: what it looked up evicted the
+    entry, or a ``deactivate()`` of its own emptied the map.
+    """
+    entries[key] = value
+    try:
+        entries.move_to_end(key)
+        while len(entries) > max_size:
+            entries.popitem(last=False)
+    except KeyError:
+        pass
+
+
 def _record_ip_name(ip: str, hostname: str) -> str:
     """Record that ``hostname`` resolved to ``ip``; return the map key used.
 
@@ -984,18 +1201,27 @@ def _record_ip_name(ip: str, hostname: str) -> str:
     most recently used one (LRU across addresses).
     """
     key = _canonical_ip(ip) or ip
-    names = _ip_to_hostname.get(key)
-    if names is None:
-        # LRU eviction: remove oldest entry when at capacity
-        if len(_ip_to_hostname) >= _IP_MAP_MAX_SIZE:
-            _ip_to_hostname.popitem(last=False)
-        _ip_to_hostname[key] = (hostname,)
-        return key
-    if names[0] != hostname:
+    names = _ip_to_hostname.get(key, ())
+    if names[:1] != (hostname,):
         others = tuple(name for name in names if name != hostname)
-        _ip_to_hostname[key] = (hostname, *others)[:_IP_MAP_MAX_NAMES]
-    _ip_to_hostname.move_to_end(key)
+        names = (hostname, *others)[:_IP_MAP_MAX_NAMES]
+    _remember(_ip_to_hostname, key, names, _IP_MAP_MAX_SIZE)
     return key
+
+
+def _record_answer(results: list[Any], hostname: str) -> list[str]:
+    """Record ``hostname`` for every address of a resolver's answer; return the map keys used.
+
+    Caller must hold ``_ip_map_lock``.
+    """
+    # (sockaddr[0] is always str; str() is for the type checker.)
+    return [_record_ip_name(str(sockaddr[0]), hostname) for *_, sockaddr in results]
+
+
+def _forget_names() -> None:
+    """Drop every recorded name.  Caller must hold ``_ip_map_lock``."""
+    _ip_to_hostname.clear()
+    _allowed_hostnames.clear()
 
 
 def _host_text(host: Any) -> str | None:
@@ -1020,14 +1246,20 @@ def _host_text(host: Any) -> str | None:
 def _extract_host_port(address: Any) -> tuple[str, int | None] | None:
     """Extract (host, port) from a socket address.
 
-    Returns None when ``address`` is not a ``(host, port, ...)`` tuple tethered
-    can read: an AF_UNIX path, another family's address shape, or an IP-family
-    address whose host or port is unusable.  ``_handle_connect`` tells these
-    apart with :func:`_is_ip_family` — the last case is refused, not allowed.
-
-    Handles:
+    Goes by the shape of ``address`` and not by the family of the socket: a
+    tuple that begins with text and an integer is a host and a port here,
+    whatever else it is.  Handles:
         AF_INET:  (host, port)
         AF_INET6: (host, port, flowinfo, scope_id)
+    and, because they begin the same way, the addresses of AF_PACKET
+    (interface, protocol, ...), of Bluetooth's L2CAP and RFCOMM (device, port,
+    ...) and of ISO-TP and J1939 on AF_CAN (interface, number, ...).
+
+    Returns None when ``address`` does not have that shape, or cannot be read:
+    an AF_UNIX path, the address of a family that uses numbers (AF_VSOCK,
+    AF_NETLINK), one item (raw AF_CAN) or two texts (AF_HYPERV), or an IP-family
+    address whose host or port is unusable.  ``_handle_connect`` tells these
+    apart with :func:`_is_ip_family` — the last case is refused, not allowed.
 
     The host may be ``str``, ``bytes`` or ``bytearray`` and the port any object
     implementing ``__index__`` (``numpy.int64`` and the like) — every form
@@ -1041,7 +1273,8 @@ def _extract_host_port(address: Any) -> tuple[str, int | None] | None:
                 return None
         try:
             return (host, operator.index(address[1]))
-        except Exception:  # TypeError, or whatever a custom __index__ raises
+        except Exception as exc:  # TypeError, or whatever a custom __index__ raises
+            _reraise_if_from_a_signal(exc)
             return None
     return None
 
@@ -1058,6 +1291,10 @@ _IP_FAMILIES = frozenset(
 def _is_ip_family(sock: Any, address: Any) -> bool:
     """Return True if a connect/send event targets an IP-family socket.
 
+    Asked only about an address that :func:`_extract_host_port` could not
+    read; one that it could is judged as a host and a port on a socket of any
+    family.
+
     Decided by the socket object carried in the audit event.  Synthetic events
     (``sys.audit`` called without a socket) carry ``None``; those are judged by
     the address shape — a tuple of two or more items is an IP-family address.
@@ -1066,6 +1303,26 @@ def _is_ip_family(sock: Any, address: Any) -> bool:
     if family is None:
         return isinstance(address, tuple) and len(address) >= 2
     return family in _IP_FAMILIES
+
+
+# INADDR_BROADCAST, which is what CPython makes of the host "<broadcast>".
+_BROADCAST_ADDRESS = "255.255.255.255"
+
+
+def _special_host_address(sock: Any, host: str) -> str:
+    """Return the address CPython turns ``""`` or ``"<broadcast>"`` into, as text.
+
+    On an IP-family socket these two are addresses and no names: INADDR_ANY
+    (IN6ADDR_ANY on an AF_INET6 socket) and INADDR_BROADCAST, which AF_INET6
+    does not have (CPython refuses it there before it raises an event).  On any
+    other socket they are what they say and come back unchanged.
+    """
+    family = getattr(sock, "family", None)
+    if family not in _IP_FAMILIES:
+        return host
+    if host:
+        return _BROADCAST_ADDRESS
+    return "::" if family == _csocket.AF_INET6 else "0.0.0.0"  # nosec B104
 
 
 def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
@@ -1087,7 +1344,7 @@ def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
         if (
             cfg is None
             and not scope_stack
-            and (not _active_scope_count or event != "socket.getaddrinfo")
+            and (not _active_scopes or event != "socket.getaddrinfo")
         ):
             return
 
@@ -1164,7 +1421,8 @@ def _proactor_loop_running() -> bool:
     try:
         loop = asyncio_mod._get_running_loop()
         return isinstance(loop, proactor_mod.BaseProactorEventLoop)
-    except Exception:  # a partially imported or replaced asyncio — not our loop
+    except Exception as exc:  # a partially imported or replaced asyncio — not our loop
+        _reraise_if_from_a_signal(exc)
         return False
 
 
@@ -1189,7 +1447,8 @@ def _warn_if_proactor_loop() -> None:
         "is unavailable on this loop: only DNS-time hostname checks apply, and "
         "raw-IP destinations, port rules and scope() connect checks are NOT "
         "enforced. Run the event loop as asyncio.SelectorEventLoop for full "
-        "enforcement."
+        "enforcement.",
+        once=True,
     )
 
 
@@ -1220,7 +1479,8 @@ def _warn_if_uvloop() -> None:
         "tethered sees none of the connections, name lookups, datagrams and process "
         "launches made through it: they are neither blocked nor reported, by a "
         "log-only policy and inside a scope() alike. Run the application on the "
-        "standard asyncio event loop (uvicorn: --loop asyncio)."
+        "standard asyncio event loop (uvicorn: --loop asyncio).",
+        once=True,
     )
 
 
@@ -1236,7 +1496,8 @@ def _is_installed(library: str) -> bool:
     """
     try:
         return importlib.util.find_spec(library) is not None
-    except Exception:
+    except Exception as exc:
+        _reraise_if_from_a_signal(exc)
         return True
 
 
@@ -1277,7 +1538,7 @@ def _refuse_import(name: str) -> None:
     if library not in _import_refusals_logged:
         # Recorded before logging: a log handler may itself import something.
         _import_refusals_logged.add(library)
-        logger.log(level, line)
+        logger.log(level, line, once=True)
     raise ImportError(message, name=library)
 
 
@@ -1315,7 +1576,8 @@ def _warn_if_fork_server_runs() -> None:
         "worker it forks is a copy of the fork server, which does not hold the policy: "
         "the workers of process pools that use the forkserver start method (the default "
         "on Linux from Python 3.14) are NOT restricted, under a locked policy either. "
-        "Call activate() before the first pool or process is started."
+        "Call activate() before the first pool or process is started.",
+        once=True,
     )
 
 
@@ -1347,6 +1609,7 @@ def _hint_at_unnamed_address(cfg: _Config, address: str) -> None:
         "connector, or activate() before aiohttp is imported; eventlet: "
         "EVENTLET_NO_GREENDNS=yes), or allow the address itself. This is said once.",
         address,
+        once=True,
     )
 
 
@@ -1372,10 +1635,62 @@ def _allows_any(policy: AllowPolicy, hosts: tuple[str, ...], port: int | None) -
     return False
 
 
+def _log_check_error(
+    layer: _Config | _ScopeConfig, reported: list[object] | None, what: str, *what_args: object
+) -> None:
+    """Log the exception being handled: the policy check of ``layer`` raised it.
+
+    ``reported`` holds the layers for which this was logged already for the
+    call that is being checked: a connection is checked a second time when
+    :func:`_fallback_resolve` finds another name for its address, and a check
+    that raises will do so again.
+    """
+    if reported is not None:
+        if any(layer is seen for seen in reported):
+            return
+        reported.append(layer)
+    # Fail-open by default: a bug in tethered should not break the host app.
+    logger.log(
+        logging.ERROR if layer.fail_closed else logging.WARNING,
+        f"tethered: error checking {what}, failing %s",
+        *what_args,
+        "closed" if layer.fail_closed else "open",
+        exc_info=True,
+    )
+
+
+def _globally_allowed(
+    cfg: _Config | None,
+    hosts: tuple[str, ...],
+    port: int | None,
+    what: str,
+    *what_args: object,
+    reported: list[object] | None = None,
+) -> bool:
+    """Return True if the global policy, where there is one, allows any of ``hosts`` on ``port``.
+
+    A check that raises counts as allowed, or under ``fail_closed`` as not
+    allowed: the caller then denies as it does for any other refusal, which
+    logs it, calls ``on_blocked`` and lets it pass if the policy is log-only.
+    The error is logged here, with ``what`` and ``what_args`` as the log's
+    name for the call that was checked (``reported``: see
+    :func:`_log_check_error`).
+    """
+    if cfg is None:
+        return True
+    try:
+        return _allows_any(cfg.policy, hosts, port)
+    except Exception as exc:
+        _reraise_if_from_a_signal(exc)
+        _log_check_error(cfg, reported, f"policy for {what}", *what_args)
+        return not cfg.fail_closed
+
+
 def _check_scopes(
     scope_stack: tuple[_ScopeConfig, ...],
     hosts: tuple[str, ...],
     port: int | None,
+    reported: list[object] | None = None,
 ) -> list[_ScopeConfig]:
     """Check one destination against all active scopes.
 
@@ -1389,25 +1704,72 @@ def _check_scopes(
     Returns every _ScopeConfig that denies it, outermost first; empty if all
     allow.  All scopes are evaluated — a log-only scope that denies must not
     hide a denial by an enforcing scope elsewhere on the stack.  The caller
-    passes each one to :func:`_enforce_scope_block` in order.
+    passes each one to :func:`_enforce_scope_block` in order.  A check that
+    raises counts as in :func:`_globally_allowed`, by the scope's own
+    ``fail_closed``, and is logged the same way.
     """
     denying: list[_ScopeConfig] = []
     for sc in scope_stack:
         try:
             if not _allows_any(sc.policy, hosts, port):
                 denying.append(sc)
-        except Exception:
+        except Exception as exc:
+            _reraise_if_from_a_signal(exc)
             if sc.fail_closed:
                 denying.append(sc)
-                continue
-            logger.warning(
-                "tethered: error checking %s for %s:%s, failing open",
-                sc.label,
-                "/".join(hosts),
-                port,
-                exc_info=True,
-            )
+            _log_check_error(sc, reported, "%s for %s:%s", sc.label, "/".join(hosts), port)
     return denying
+
+
+def _reraise_if_from_a_signal(exc: BaseException) -> None:
+    """Raise ``exc`` again if a signal handler raised it; called where errors are passed over.
+
+    Python runs a signal handler between two instructions of whatever runs in
+    the main thread, and what the handler raises (a worker's time limit) comes
+    out of that code as if it were an error of its own.  It is no error of a
+    policy check or of an ``on_blocked`` callback, though: it is meant for the
+    application, which would never learn of it, and passed over as an error of
+    the check it would let a connection through that the policy refuses.
+    Raised out of the audit hook, it ends the call that was being checked.
+
+    The traceback tells the two apart.  A handler is called with the number
+    of the signal and the frame it interrupted, and that frame is the one
+    above the handler's own in the traceback of what it raises; no other
+    function is called that way.  Not recognised: a handler written in C, one
+    that has deleted or rebound its arguments, and an exception that was set
+    from another thread (``PyThreadState_SetAsyncExc``), which has no frame.
+    """
+    entry = exc.__traceback__
+    while entry is not None and entry.tb_next is not None:
+        interrupted, entry = entry.tb_frame, entry.tb_next
+        called_with = inspect.getargvalues(entry.tb_frame)
+        given = [called_with.locals.get(name) for name in called_with.args]
+        if called_with.varargs is not None:  # ``def handler(*_)``, or a decorator's wrapper
+            rest = called_with.locals.get(called_with.varargs)
+            given += rest if isinstance(rest, tuple) else ()
+        if any(b is interrupted and type(a) is int for a, b in itertools.pairwise(given)):
+            raise exc
+
+
+def _notify(
+    on_blocked: Callable[[str, int | None], None] | None, host: str, port: int | None
+) -> None:
+    """Call the ``on_blocked`` callback of a layer, where it has one.
+
+    What the callback raises does not decide about the call that was refused.
+    """
+    if on_blocked is None:
+        return
+    try:
+        on_blocked(host, port)
+    except Exception as exc:
+        _reraise_if_from_a_signal(exc)
+        logger.debug(
+            "tethered: on_blocked callback raised for %s%s",
+            host,
+            "" if port is None else f":{port}",
+            exc_info=True,
+        )
 
 
 def _refusal_verb(log_only: bool) -> str:
@@ -1445,16 +1807,7 @@ def _enforce_scope_block(
         extra,
     )
 
-    if sc.on_blocked is not None:
-        try:
-            sc.on_blocked(host, port)
-        except Exception:
-            logger.debug(
-                "tethered: on_blocked callback raised for %s:%s",
-                host,
-                port,
-                exc_info=True,
-            )
+    _notify(sc.on_blocked, host, port)
 
     if not sc.log_only:
         raise EgressBlocked(
@@ -1491,15 +1844,7 @@ def _deny_unreadable(
             host,
         )
 
-        if cfg.on_blocked is not None:
-            try:
-                cfg.on_blocked(host, None)
-            except Exception:
-                logger.debug(
-                    "tethered: on_blocked callback raised for %s",
-                    host,
-                    exc_info=True,
-                )
+        _notify(cfg.on_blocked, host, None)
 
         if not cfg.log_only:
             raise EgressBlocked(host, None, scope_hint=_hint_from_stack(scope_stack))
@@ -1510,13 +1855,9 @@ def _deny_unreadable(
 
 def _remember_allowed_hostname(hostname: str) -> None:
     """Record ``hostname`` as a candidate for :func:`_fallback_resolve` (bounded LRU)."""
-    with _ip_map_lock:
-        if hostname in _allowed_hostnames:
-            _allowed_hostnames.move_to_end(hostname)
-        else:
-            if len(_allowed_hostnames) >= _ALLOWED_HOSTNAMES_MAX_SIZE:
-                _allowed_hostnames.popitem(last=False)
-            _allowed_hostnames[hostname] = None
+    _holding(
+        _ip_map_lock, _remember, _allowed_hostnames, hostname, None, _ALLOWED_HOSTNAMES_MAX_SIZE
+    )
 
 
 def _handle_dns_lookup(
@@ -1535,6 +1876,13 @@ def _handle_dns_lookup(
 
     The host may be ``str``, ``bytes`` or ``bytearray``.  ``None`` and empty
     hosts name the local machine and are not checked.
+
+    ``"<broadcast>"`` is the address 255.255.255.255 to these functions, as
+    it is to ``connect()`` (``getaddrinfo()`` hands it to the resolver like
+    any other name).  It is checked as that address.  An address in digits
+    needs no forward lookup and is not checked at ``gethostbyname``; this one
+    is all the same, because ``gethostbyname_ex()`` goes on to ask the
+    resolver for the name, and its event is no different.
     """
     host = args[0]
     if not isinstance(host, str):
@@ -1547,9 +1895,10 @@ def _handle_dns_lookup(
     if not host:
         return
 
-    host_lower = _normalize_host(host)
+    broadcast = host == "<broadcast>"
+    host_lower = _BROADCAST_ADDRESS if broadcast else _normalize_host(host)
 
-    if event != "socket.gethostbyaddr" and _is_ip(host_lower):
+    if event != "socket.gethostbyaddr" and not broadcast and _is_ip(host_lower):
         return
 
     # Self-introspection short-circuit: ``socket.getfqdn()``,
@@ -1570,50 +1919,20 @@ def _handle_dns_lookup(
         return
 
     # ── Global policy check ──
-    global_allowed = True
-    if cfg is not None:
-        try:
-            allowed = cfg.policy.is_allowed(host_lower, _normalized=True)
-        except Exception:
-            if cfg.fail_closed:
-                logger.error(
-                    "tethered: error checking policy for %s(%s), failing closed",
-                    event,
-                    host,
-                    exc_info=True,
-                )
-                raise EgressBlocked(
-                    host_lower, None, scope_hint=_hint_from_stack(scope_stack)
-                ) from None
-            logger.warning(
-                "tethered: error checking policy for %s(%s), failing open",
-                event,
-                host,
-                exc_info=True,
-            )
-            allowed = True  # fail-open: treat as allowed, continue to scope checks
+    global_allowed = _globally_allowed(cfg, (host_lower,), None, "%s(%s)", event, host)
+    if cfg is not None and not global_allowed:
+        logger.warning("tethered: %s %s for %s", _refusal_verb(cfg.log_only), event, host_lower)
 
-        if not allowed:
-            global_allowed = False
-            logger.warning("tethered: %s %s for %s", _refusal_verb(cfg.log_only), event, host_lower)
+        _notify(cfg.on_blocked, host_lower, None)
 
-            if cfg.on_blocked is not None:
-                try:
-                    cfg.on_blocked(host_lower, None)
-                except Exception:
-                    logger.debug(
-                        "tethered: on_blocked callback raised for %s",
-                        host_lower,
-                        exc_info=True,
-                    )
-
-            if not cfg.log_only:
-                raise EgressBlocked(host_lower, None, scope_hint=_hint_from_stack(scope_stack))
+        if not cfg.log_only:
+            raise EgressBlocked(host_lower, None, scope_hint=_hint_from_stack(scope_stack))
 
     # ── Scope checks ──
     # Every denying scope is reported; a log-only one returns and the loop
     # moves on, the first enforcing one raises.
-    for blocking_scope in _check_scopes(scope_stack, (host_lower,), None):
+    denying = _check_scopes(scope_stack, (host_lower,), None)
+    for blocking_scope in denying:
         _enforce_scope_block(
             blocking_scope,
             host_lower,
@@ -1627,12 +1946,30 @@ def _handle_dns_lookup(
     # through establishes connect-time identity, as getaddrinfo does: record
     # the name as a fallback candidate so that a connect to the address it
     # returned is matched back to it by _fallback_resolve.  The IP map itself
-    # is not populated here — that needs a lookup of our own, and
-    # _c_guardian.resolve only accepts _handle_getaddrinfo and
-    # _fallback_resolve as callers.  Reverse lookups resolve an address, not
-    # a name, so there is nothing to record for them.
-    if event == "socket.gethostbyname" and global_allowed:
+    # is not populated here: that needs a lookup of our own, which is left
+    # until a connect asks for it.  Reverse lookups resolve an address, not a
+    # name, so there is nothing to record for them.
+    if (
+        event == "socket.gethostbyname"
+        and not broadcast
+        and (global_allowed or _a_scope_may_allow(scope_stack, denying))
+    ):
         _remember_allowed_hostname(host_lower)
+
+
+def _a_scope_may_allow(scope_stack: tuple[_ScopeConfig, ...], denying: list[_ScopeConfig]) -> bool:
+    """Return True if a scope may allow the name that a log-only global policy does not.
+
+    For a lookup that went through: no enforcing scope is among ``denying``,
+    those of ``scope_stack`` that do not allow the name.  The connection that
+    follows goes ahead as far as the global policy is concerned, and a scope
+    that allows it by its name needs the name to be recorded.  A context
+    without scopes can be looking the name up for a scope that is active
+    elsewhere: asyncio does it in an executor thread (see ``_audit_hook``).
+    """
+    if scope_stack:
+        return len(denying) < len(scope_stack)
+    return bool(_active_scopes)
 
 
 def _handle_getaddrinfo(
@@ -1658,6 +1995,8 @@ def _handle_getaddrinfo(
     local machine and are not checked.
     """
     host = args[0]
+    if type(host) is _OwnLookup and _is_own_lookup(host):
+        return
     if not isinstance(host, str):
         if host is None:
             return
@@ -1671,11 +2010,13 @@ def _handle_getaddrinfo(
     if _is_ip(host):
         return
 
-    # Reentrancy guard: our own resolution call triggers this hook again
-    if _in_hook.get():
-        return
-
     host_lower = _normalize_host(host)
+
+    # tethered's own lookup again, as a copy of the host: see _thread_lookup.
+    # (Nothing is noted outside such a lookup, so this costs one attribute.)
+    own = getattr(_thread_lookup, "current", None)
+    if own is not None and host_lower == _normalize_host(own) and _is_own_lookup(own):
+        return
 
     # Self-introspection short-circuit: see ``_handle_dns_lookup`` for
     # rationale.  Apps may also do ``getaddrinfo(gethostname(), ...)``
@@ -1685,52 +2026,22 @@ def _handle_getaddrinfo(
         return
 
     # ── Global policy check ──
-    global_allowed = True
-    if cfg is not None:
-        try:
-            allowed = cfg.policy.is_allowed(host_lower, _normalized=True)
-        except Exception:
-            if cfg.fail_closed:
-                logger.error(
-                    "tethered: error checking policy for getaddrinfo(%s), failing closed",
-                    host,
-                    exc_info=True,
-                )
-                raise EgressBlocked(
-                    host_lower, None, scope_hint=_hint_from_stack(scope_stack)
-                ) from None
-            logger.warning(
-                "tethered: error checking policy for getaddrinfo(%s), failing open",
-                host,
-                exc_info=True,
-            )
-            allowed = True  # fail-open: treat as allowed, continue to scope checks
+    global_allowed = _globally_allowed(cfg, (host_lower,), None, "getaddrinfo(%s)", host)
+    if cfg is not None and not global_allowed:
+        logger.warning("tethered: %s getaddrinfo for %s", _refusal_verb(cfg.log_only), host_lower)
 
-        if not allowed:
-            global_allowed = False
-            logger.warning(
-                "tethered: %s getaddrinfo for %s", _refusal_verb(cfg.log_only), host_lower
-            )
+        _notify(cfg.on_blocked, host_lower, None)
 
-            if cfg.on_blocked is not None:
-                try:
-                    cfg.on_blocked(host_lower, None)
-                except Exception:
-                    logger.debug(
-                        "tethered: on_blocked callback raised for %s",
-                        host_lower,
-                        exc_info=True,
-                    )
-
-            if not cfg.log_only:
-                raise EgressBlocked(host_lower, None, scope_hint=_hint_from_stack(scope_stack))
-            # Log-only global denial: carry on to the scope checks — an
-            # enforcing scope must still be able to refuse the lookup.
+        if not cfg.log_only:
+            raise EgressBlocked(host_lower, None, scope_hint=_hint_from_stack(scope_stack))
+        # Log-only global denial: carry on to the scope checks — an
+        # enforcing scope must still be able to refuse the lookup.
 
     # ── Scope checks (before candidate recording and IP map population) ──
     # Every denying scope is reported; a log-only one returns and the loop
     # moves on, the first enforcing one raises.
-    for blocking_scope in _check_scopes(scope_stack, (host_lower,), None):
+    denying = _check_scopes(scope_stack, (host_lower,), None)
+    for blocking_scope in denying:
         _enforce_scope_block(
             blocking_scope,
             host_lower,
@@ -1745,152 +2056,172 @@ def _handle_getaddrinfo(
     # causing the *global* policy to hard-block a connection that the scope
     # only intended to log.
 
-    if not global_allowed:
-        # Denied by a log-only global policy: the lookup proceeds, but the name
-        # is not recorded — neither as a fallback candidate nor in the IP map.
+    if not global_allowed and not _a_scope_may_allow(scope_stack, denying):
+        # Denied by a log-only global policy, and no scope needs the name: the
+        # lookup proceeds, but the name is not recorded — neither as a
+        # fallback candidate nor in the IP map.
         return
 
     # Record the hostname for the connect-time fallback-resolve path.  Done
     # only here, after the global policy and every enforcing scope have let
     # the lookup through: a name one of them refused must never become a
     # candidate, or tethered itself would look it up later from
-    # _fallback_resolve.  A name that only log-only scopes object to is
+    # _fallback_resolve.  A name that only log-only layers object to is
     # recorded, mirroring how _ip_to_hostname is populated below.
     _remember_allowed_hostname(host_lower)
 
-    # Resolve and store IP -> hostname mapping for allowed hosts.
-    # When the C guardian is active, _c_guardian.resolve() manages a C-internal
-    # resolving_depth counter that the guardian audit hook trusts.  This prevents
-    # _in_hook.set(True) from being used to bypass enforcement in locked mode.
-    # Falls back to _csocket (CPython's C-level _socket module) when the guardian
-    # is not active, to avoid gevent/eventlet monkey-patched getaddrinfo.
-    _token = _in_hook.set(True)
+    # Resolve and store IP -> hostname mapping for allowed hosts.  Optional: if
+    # the lookup fails, enforcement still works by name at the DNS level.
+    results = _lookup_addresses(
+        host,
+        args[1] if len(args) >= 2 else None,
+        args[2] if len(args) >= 3 and isinstance(args[2], int) else 0,
+        args[3] if len(args) >= 4 and isinstance(args[3], int) else 0,
+        args[4] if len(args) >= 5 and isinstance(args[4], int) else 0,
+    )
+    _holding(_ip_map_lock, _record_answer, results, host_lower)
+
+
+# What a resolver call can raise by itself: OSError (socket.gaierror among
+# them) for a lookup that failed or a port it does not take, UnicodeError for
+# a name that cannot be encoded, OverflowError for a port number that is too
+# large, MemoryError, and RuntimeError from the guardian's resolve() (the
+# policy was unlocked a moment ago).
+_RESOLVER_ERRORS = (OSError, UnicodeError, OverflowError, MemoryError, RuntimeError)
+
+
+def _lookup_addresses(
+    host: str, port: Any, family: int = 0, socktype: int = 0, proto: int = 0
+) -> list[Any]:
+    """Look ``host`` up for tethered itself; return the resolver's answer, empty if it failed.
+
+    Every lookup tethered makes goes through here.  Under a lock the C
+    guardian makes it, with the resolver it captured, for this function
+    alone.  Otherwise it is CPython's C-level ``_socket.getaddrinfo``, which
+    gevent and eventlet do not patch.  The caller's flags are not part of the
+    audit event, so none are passed.
+
+    A failed lookup must not fail the caller's.  But a signal handler that
+    runs before the resolver has returned to this function raises right
+    here, and what it raises (a timeout, usually) is the caller's to see.
+    So is the refusal of another audit hook.  Those were raised in a frame
+    of their own, which the traceback shows below this one; the resolver is
+    C and has none.  A name that cannot be encoded is the exception: that
+    codec is Python code.
+    """
+    # (str.__str__: the text itself, where str() asks a subclass, such as an enum.)
+    lookup = _OwnLookup(str.__str__(host))
+    lookup.pending = True
+    # (A lookup can be under way in this thread already: a signal handler
+    # that looks a name up before the resolver has raised its event.)
+    outer = getattr(_thread_lookup, "current", None)
     try:
-        port = args[1] if len(args) >= 2 else None
-        family = args[2] if len(args) >= 3 and isinstance(args[2], int) else 0
-        socktype = args[3] if len(args) >= 4 and isinstance(args[3], int) else 0
-        proto = args[4] if len(args) >= 5 and isinstance(args[4], int) else 0
-        # The audit event ends there: the caller's flags are not part of it,
-        # so this lookup is made without any.
-        if _c_guardian is not None and _c_guardian.is_active():
-            results = _c_guardian.resolve(host, port, family, socktype, proto, 0)
-        else:
-            results = _csocket.getaddrinfo(host, port, family, socktype, proto, 0)
-        with _ip_map_lock:
-            for _family, _socktype, _proto, _canonname, sockaddr in results:
-                # sockaddr[0] is always str; cast for the type checker
-                _record_ip_name(str(sockaddr[0]), host_lower)
-    except Exception:
-        # Best-effort: gevent/eventlet monkey-patched resolvers can raise
-        # RuntimeError or other non-OSError exceptions (e.g. thread pool
-        # exhaustion).  The IP map is optional — connect enforcement still
-        # works via hostname matching at the DNS level.
-        logger.debug(
-            "tethered: IP map resolution failed for %s (best-effort, non-fatal)",
-            host,
-            exc_info=True,
-        )
-    finally:
-        _in_hook.reset(_token)
+        try:
+            _thread_lookup.current = lookup
+            if _c_guardian is not None and _c_guardian.is_active():
+                return _c_guardian.resolve(lookup, port, family, socktype, proto, 0)
+            return _csocket.getaddrinfo(lookup, port, family, socktype, proto, 0)
+        finally:
+            lookup.pending = False
+            _thread_lookup.current = outer
+    except _RESOLVER_ERRORS as exc:
+        raised_in = exc.__traceback__ and exc.__traceback__.tb_next
+        if raised_in is not None and not isinstance(exc, UnicodeError):
+            raise
+        logger.debug("tethered: lookup of %s failed (best-effort, non-fatal)", host, exc_info=True)
+        return []
 
 
-# Maximum hostnames to re-resolve on a single connect-time IP-map miss.
+def _is_own_lookup(host: _OwnLookup) -> bool:
+    """Return True for the event of the lookup that ``host`` was made for: once, and only then.
+
+    ``host`` is the object an event carries, or the one noted for this thread
+    when the event carries a copy of it (see ``_thread_lookup``).  Under a
+    lock the C guardian is asked, which knows the object it has handed to the
+    resolver on this thread.  What the object itself says counts only
+    without a lock: Python code can write it.
+    """
+    if _c_guardian is not None and _c_guardian.is_active():
+        return _c_guardian.own_lookup(host)
+    pending, host.pending = host.pending, False
+    return pending
+
+
+# Maximum hostnames to re-resolve for a single connect that is not allowed.
 # Bounds worst-case work to a small constant (each iteration is one
 # OS-cached DNS lookup) and limits the surface area for any DNS-based
 # amplification a malicious caller could create by feeding many fake
-# unmapped IPs through socket.connect.
+# IPs through socket.connect.
 _FALLBACK_RESOLVE_MAX_CANDIDATES = 30
 
 
-def _fallback_resolve(target_ip: str, port: int | None) -> str | None:
-    """Re-resolve recently-allowed hostnames to find one that maps to ``target_ip``.
+def _fallback_resolve(
+    target_ip: str,
+    port: int | None,
+    known: tuple[str, ...] = (),
+    unmet: Iterable[AllowPolicy] = (),
+) -> tuple[str, ...]:
+    """Re-resolve recently-allowed hostnames to find those that map to ``target_ip``.
 
-    Called from :func:`_handle_connect` when an IP isn't in
-    :data:`_ip_to_hostname`.  Mitigates DNS divergence between tethered's
-    audit-time ``getaddrinfo`` (used to populate the IP map) and CPython's
-    own ``getaddrinfo`` (whose results are returned to the application).
-    Under load-balanced services with short TTLs (Microsoft Entra ID,
-    M365, large CDNs) and gevent threadpool latency, the two queries can
-    return different IP sets, leaving the connect-time IP unmapped.  It is
-    also how an address obtained through ``gethostbyname`` /
-    ``gethostbyname_ex`` is matched to its name: those lookups record a
-    candidate here but no mapping.
+    Called from :func:`_handle_connect` for an address that some layer does
+    not allow by the names in :data:`_ip_to_hostname`.  Mitigates DNS
+    divergence between tethered's audit-time ``getaddrinfo`` (used to
+    populate the IP map) and CPython's own ``getaddrinfo`` (whose results are
+    returned to the application).  Under load-balanced services with short
+    TTLs (Microsoft Entra ID, M365, large CDNs) and gevent threadpool
+    latency, the two queries can return different IP sets, leaving the
+    connect-time IP without the name it was looked up by.  It is also how an
+    address obtained through ``gethostbyname`` / ``gethostbyname_ex`` is
+    matched to its name: those lookups record a candidate here but no
+    mapping.
 
-    Returns the matching hostname (and enriches :data:`_ip_to_hostname`
-    so future connects to the same IP take the fast path) on hit; returns
-    ``None`` on miss.  Addresses are compared in canonical form (see
-    :func:`_canonical_ip`).  Per-hostname resolve failures are swallowed and
-    the search continues — sustained DNS failure for every candidate
-    yields ``None``, leaving the calling :func:`_handle_connect` to block
-    on the original miss.
+    ``known`` are the names the address has already (several hosts can share
+    one, on a CDN for example), and ``unmet`` the policies that allow it by
+    none of them.  Until the address has a name, each candidate is looked
+    up; the first that maps to it gives a refusal something better to
+    report than the address.  From then on only a candidate that one of the
+    ``unmet`` policies allows on ``port`` is, since no other can change the
+    outcome.
 
-    In locked mode the resolve goes through :func:`_c_guardian.resolve`,
-    whose caller verification accepts ``_fallback_resolve``'s ``__code__``
-    as a second authorized caller alongside :func:`_handle_getaddrinfo`.
-    Outside locked mode the resolve goes through :data:`_csocket.getaddrinfo`
-    directly (immune to gevent/eventlet monkey-patching).
+    Returns the names of the address, ``known`` with what was found in front
+    (and enriches :data:`_ip_to_hostname`, so future connects to the same IP
+    take the fast path).  Addresses are compared in canonical form (see
+    :func:`_canonical_ip`).  A candidate that cannot be resolved is passed
+    over: sustained DNS failure for every candidate returns ``known``,
+    leaving the calling :func:`_handle_connect` to block.
     """
-    # Snapshot recent-first under the lock (LRU order: newest is rightmost).
-    with _ip_map_lock:
-        candidates = list(reversed(_allowed_hostnames))[:_FALLBACK_RESOLVE_MAX_CANDIDATES]
-
-    if not candidates:
-        return None
+    # Snapshot under the lock, read recent-first (LRU order: newest is rightmost).
+    recent = _holding(_ip_map_lock, list, _allowed_hostnames)
+    candidates = [name for name in reversed(recent) if name not in known]
 
     target_key = _canonical_ip(target_ip) or target_ip
-
-    _token = _in_hook.set(True)
-    try:
-        for hostname in candidates:
-            try:
-                if _c_guardian is not None and _c_guardian.is_active():
-                    results = _c_guardian.resolve(hostname, port, 0, 0, 0, 0)
-                else:
-                    results = _csocket.getaddrinfo(hostname, port, 0, 0, 0, 0)
-            except Exception:
-                # Per-hostname failures (NXDOMAIN, timeout, gevent threadpool
-                # exhaustion, etc.) must not abort the whole search.
-                logger.debug(
-                    "tethered: fallback resolve of %s failed (continuing)",
-                    hostname,
-                    exc_info=True,
-                )
-                continue
-
-            matched = False
-            with _ip_map_lock:
-                for _fam, _stype, _proto, _canon, sockaddr in results:
-                    if _record_ip_name(str(sockaddr[0]), hostname) == target_key:
-                        matched = True
-            if matched:
-                logger.debug(
-                    "tethered: fallback resolved %s to %s (DNS divergence)",
-                    target_ip,
-                    hostname,
-                )
-                return hostname
-        return None
-    finally:
-        _in_hook.reset(_token)
+    names = known
+    unmet = list(unmet)
+    for hostname in candidates[:_FALLBACK_RESOLVE_MAX_CANDIDATES]:
+        if names and not any(_may_allow(policy, hostname, port) for policy in unmet):
+            continue
+        results = _lookup_addresses(hostname, port)
+        if target_key in _holding(_ip_map_lock, _record_answer, results, hostname):
+            logger.debug(
+                "tethered: fallback resolved %s to %s (DNS divergence)",
+                target_ip,
+                hostname,
+            )
+            names = (hostname, *names)
+            unmet = [policy for policy in unmet if not _may_allow(policy, hostname, port)]
+    return names
 
 
-def _allowed_by_every_layer(
-    cfg: _Config | None,
-    scope_stack: tuple[_ScopeConfig, ...],
-    host: str,
-    port: int | None,
-) -> bool:
-    """Return True when the global policy and every scope allow ``host`` as given.
+def _may_allow(policy: AllowPolicy, host: str, port: int | None) -> bool:
+    """Return True if ``policy`` allows ``host`` (already normalized) on ``port``.
 
-    ``host`` must already be normalized.  A policy error counts as "not known
-    to be allowed", which leaves the decision, and the reporting of the error,
-    to the caller's normal path.
+    A policy error counts as "no", which leaves the decision, and the
+    reporting of the error, to :func:`_handle_connect`.
     """
     try:
-        if cfg is not None and not cfg.policy.is_allowed(host, port, _normalized=True):
-            return False
-        return all(sc.policy.is_allowed(host, port, _normalized=True) for sc in scope_stack)
-    except Exception:
+        return policy.is_allowed(host, port, _normalized=True)
+    except Exception as exc:
+        _reraise_if_from_a_signal(exc)
         return False
 
 
@@ -1911,8 +2242,8 @@ _SOCKETPAIR_HOSTS = frozenset(("127.0.0.1", "::1"))
 def _is_own_socketpair_connect(event: str, ip_key: str | None, port: int | None) -> bool:
     """Return True for the connect with which ``socket.socketpair()`` joins its own two sockets.
 
-    Called by :func:`_handle_connect` only where a connect would be refused,
-    or searched for a hostname, never for one that is allowed: a policy
+    Called by :func:`_handle_connect` only for a connect that some layer does
+    not allow, before anything is searched or reported: a policy
     without localhost would otherwise refuse the creation of every asyncio
     event loop on Windows.  The connect is the fallback's when the frame that
     made it runs the fallback's code (:data:`_SOCKETPAIR_FALLBACK_CODE`), the
@@ -1942,7 +2273,8 @@ def _is_own_socketpair_connect(event: str, ip_key: str | None, port: int | None)
             and _csocket.socket.getsockopt(listener, _csocket.SOL_SOCKET, _csocket.SO_ACCEPTCONN)
             != 0
         )
-    except Exception:  # no such frame, no socket, a closed one: left to the policy
+    except Exception as exc:  # no such frame, no socket, a closed one: left to the policy
+        _reraise_if_from_a_signal(exc)
         return False
 
 
@@ -1956,9 +2288,6 @@ def _handle_connect(
 
     Audit event args: (socket_obj, address)
     """
-    if _in_hook.get():
-        return
-
     address = args[1]
     if address is None and event == "socket.sendmsg":
         # sendmsg() with no address: a write on a connected socket.  It names
@@ -1970,130 +2299,114 @@ def _handle_connect(
         return
     parsed = _extract_host_port(address)
     if parsed is None:
-        # Not an address tethered can read.  For AF_UNIX and other non-IP
-        # families that is expected and there is nothing to check.  On an
-        # IP-family socket it is refused: an address CPython can connect to
-        # but tethered cannot match must not slip past the policy.
+        # Not a host and a port.  AF_UNIX and most other non-IP families have
+        # addresses of another shape; those are not checked (docs/security.md
+        # says so).  On an IP-family socket it is refused: an address CPython
+        # can connect to but tethered cannot match must not slip past the
+        # policy.
         if _is_ip_family(args[0], address):
             _deny_unreadable(cfg, scope_stack, event, address)
         return
 
+    # From here on the address is judged as a host and a port.  That includes
+    # the few non-IP addresses that begin like one (see _extract_host_port),
+    # AF_PACKET's among them: no rule is written for an interface name, so in
+    # effect they are refused.
     host, port = parsed
+    if not host or host == "<broadcast>":
+        host = _special_host_address(args[0], host)
 
-    # Look up the original hostname(s) if this is an IP
-    resolved_from: str | None = None
     check_host = _normalize_host(host)
     # Every name a policy may allow this destination by: the hostnames its
     # address is known to have resolved from (most recent first), then the
     # host as given.  A policy allows the destination if it allows ANY of them.
     hosts: tuple[str, ...] = (check_host,)
+    names: tuple[str, ...] = ()
 
+    # Look up the original hostname(s) if this is an IP
     ip_key = _canonical_ip(check_host)
     if ip_key is not None:
-        with _ip_map_lock:
-            names = _ip_to_hostname.get(ip_key, ())
-            # LRU: move to end on access so recently-used entries survive eviction
-            if names:
-                _ip_to_hostname.move_to_end(ip_key)
-        if not names and not _allowed_by_every_layer(cfg, scope_stack, check_host, port):
-            # The pair socket.socketpair() connects on loopback is let through
-            # here, before the search, which would re-resolve every candidate
-            # for it; below, where a layer refuses, for an address with names.
-            if _is_own_socketpair_connect(event, ip_key, port):
-                return
-            # IP map miss — could be DNS divergence (load-balanced service,
-            # short TTL, gevent threadpool latency) where the IP CPython
-            # returned to the application differs from what tethered's
-            # audit-time getaddrinfo saw.  Re-resolve recently-allowed
-            # hostnames to find one that maps to this IP.  Hot path
-            # (mapped IP) is unaffected; cost only on the miss.
-            #
-            # Skipped when every layer already allows the raw IP (loopback,
-            # an IP or CIDR rule): no hostname can change that outcome, and
-            # the search costs up to _FALLBACK_RESOLVE_MAX_CANDIDATES lookups.
-            fallback = _fallback_resolve(ip_key, port)
-            if fallback is not None:
-                names = (fallback,)
-        if names:
-            hosts = (*names, check_host)
-            # Reported (exception, logs, callbacks) under the name most
-            # recently seen for the address.
-            resolved_from = check_host = names[0]
-
-    # ── Global policy check ──
-    global_allowed = True
-    if cfg is not None:
+        owned = _ip_map_lock._is_owned()
         try:
-            # Allowed if any mapped hostname, or the raw IP, is allowed.
-            allowed = _allows_any(cfg.policy, hosts, port)
-        except Exception:
-            if cfg.fail_closed:
-                logger.error(
-                    "tethered: error checking policy for %s:%s, failing closed",
-                    host,
-                    port,
-                    exc_info=True,
-                )
-                raise EgressBlocked(
-                    host,
-                    port,
-                    resolved_from=resolved_from,
-                    scope_hint=_hint_from_stack(scope_stack),
-                ) from None
-            # Fail-open: a bug in tethered should not break the host app
-            logger.warning(
-                "tethered: error checking policy for %s:%s, failing open",
+            with _ip_map_lock:
+                names = _ip_to_hostname.get(ip_key, ())
+                # LRU: move to end on access so recently-used entries survive eviction
+                if names:
+                    hosts = (*names, check_host)
+                    _ip_to_hostname.move_to_end(ip_key)
+        except KeyError:  # a signal handler, as in _remember()
+            pass
+        finally:
+            if not owned:
+                _let_go(_ip_map_lock)
+
+    # Each layer is asked about the hostnames and the raw IP together, and
+    # every layer must allow.  An ordinary connection ends here.
+    reported: list[object] = []  # the layers whose check raised, and was logged
+    global_allowed = _globally_allowed(cfg, hosts, port, "%s:%s", host, port, reported=reported)
+    denying = _check_scopes(scope_stack, hosts, port, reported) if scope_stack else []
+    if global_allowed and not denying:
+        return
+
+    # The pair socket.socketpair() connects on loopback is let through here,
+    # before the search, which would re-resolve candidates for it.
+    if _is_own_socketpair_connect(event, ip_key, port):
+        return
+
+    # A layer does not allow the address by any name known for it.  It may
+    # have one tethered has not seen: DNS divergence (load-balanced service,
+    # short TTL, gevent threadpool latency), where the IP CPython returned to
+    # the application differs from what tethered's audit-time getaddrinfo
+    # saw, or an address that came from gethostbyname().  Re-resolve
+    # recently-allowed hostnames to find one that maps to this IP and that
+    # the layer allows.  Nothing is searched for a connect that is allowed
+    # (loopback, an IP or CIDR rule, a known name).
+    if ip_key is not None:
+        unmet = [sc.policy for sc in denying]
+        if cfg is not None and not global_allowed:
+            unmet.append(cfg.policy)
+        found = _fallback_resolve(ip_key, port, names, unmet)
+        if found != names:
+            names = found
+            hosts = (*names, check_host)
+            global_allowed = _globally_allowed(
+                cfg, hosts, port, "%s:%s", host, port, reported=reported
+            )
+            denying = _check_scopes(scope_stack, hosts, port, reported)
+
+    # Reported (exception, logs, callbacks) under the name most recently
+    # seen for the address.
+    resolved_from: str | None = None
+    if names:
+        resolved_from = check_host = names[0]
+
+    # ── Denied by the global policy ──
+    if cfg is not None and not global_allowed:
+        display = resolved_from if resolved_from and resolved_from != host else host
+        logger.warning(
+            "tethered: %s %s to %s:%s%s",
+            _refusal_verb(cfg.log_only),
+            event.split(".")[-1],
+            display,
+            port,
+            f" (IP: {host})" if resolved_from and resolved_from != host else "",
+        )
+        if _unnamed_address_hint_pending and ip_key is not None and not resolved_from:
+            _hint_at_unnamed_address(cfg, host)
+
+        _notify(cfg.on_blocked, check_host, port)
+
+        if not cfg.log_only:
+            raise EgressBlocked(
                 host,
                 port,
-                exc_info=True,
+                resolved_from=resolved_from,
+                scope_hint=_hint_from_stack(scope_stack),
             )
-            allowed = True  # fail-open: treat as allowed, continue to scope checks
 
-        if not allowed:
-            if _is_own_socketpair_connect(event, ip_key, port):
-                return
-            global_allowed = False
-            display = resolved_from if resolved_from and resolved_from != host else host
-            logger.warning(
-                "tethered: %s %s to %s:%s%s",
-                _refusal_verb(cfg.log_only),
-                event.split(".")[-1],
-                display,
-                port,
-                f" (IP: {host})" if resolved_from and resolved_from != host else "",
-            )
-            if _unnamed_address_hint_pending and ip_key is not None and not resolved_from:
-                _hint_at_unnamed_address(cfg, host)
-
-            if cfg.on_blocked is not None:
-                try:
-                    cfg.on_blocked(check_host, port)
-                except Exception:
-                    logger.debug(
-                        "tethered: on_blocked callback raised for %s:%s",
-                        check_host,
-                        port,
-                        exc_info=True,
-                    )
-
-            if not cfg.log_only:
-                raise EgressBlocked(
-                    host,
-                    port,
-                    resolved_from=resolved_from,
-                    scope_hint=_hint_from_stack(scope_stack),
-                )
-
-    # ── Scope checks ──
-    # Each scope is asked about the mapped hostnames and the raw IP together:
-    # a scope allows the connection if it allows ANY of them (the same rule
-    # the global policy applies above), and every scope must allow.
-    #
+    # ── Denied by scopes ──
     # Every denying scope is reported; a log-only one returns and the loop
     # moves on, the first enforcing one raises.
-    denying = _check_scopes(scope_stack, hosts, port)
-    if denying and _is_own_socketpair_connect(event, ip_key, port):
-        return
     for blocking_scope in denying:
         _enforce_scope_block(
             blocking_scope,
@@ -2106,56 +2419,114 @@ def _handle_connect(
         )
 
 
-# Longest program name a launch description quotes from a Windows command
-# line (MAX_PATH); a longer first token is cut.
+# Longest program name a launch description quotes (MAX_PATH); a longer one is
+# cut.
 _LAUNCH_DESC_PROGRAM_MAX = 260
+
+# The ``NAME=value`` words in front of a shell command, their values written
+# plainly or in quotes.  A value written in another way (``$(...)``, a
+# backtick, a backslash) is not taken apart.
+_SHELL_ASSIGNMENTS = re.compile(
+    r"""\s*(?:[A-Za-z_]\w*\+?=(?:[^\s"'`\\(){};&|<>]|'[^']*'|"[^"`\\$]*")*(?:\s+|$))*"""
+)
+_SHELL_WORD_END = re.compile(r"[\s;&|<>]")
+
+# A URL as far as its host.  Two letters at least: one is a Windows drive.
+_URL_START = re.compile(r"([A-Za-z][A-Za-z0-9+.-]+:)(//)?([^/?#\\]*)")
+
+
+def _program_text(program: Any, argv: Any = None) -> str:
+    """Return the name of a launched program the way logs and exceptions quote it.
+
+    On one line, control characters escaped, cut to
+    ``_LAUNCH_DESC_PROGRAM_MAX``.  The arguments are left out of every
+    description on purpose: command lines routinely carry credentials that
+    don't belong in logs or exception text.  A command line can also arrive
+    in the program's place: ``Popen("curl -u user:secret ...")`` without
+    ``shell=True`` launches, on POSIX, a program of that name.  So where
+    ``argv``, the argument list, holds the program and nothing else, only
+    the first word of a name with spaces is quoted.
+    """
+    words = (_env_text(program) or "").split()
+    cut = len(words) > 1 and isinstance(argv, (list, tuple)) and len(argv) == 1
+    text = " ".join([words[0], "..."] if cut else words)
+    text = "".join(char if char.isprintable() else ascii(char)[1:-1] for char in text)
+    if len(text) > _LAUNCH_DESC_PROGRAM_MAX:
+        text = text[:_LAUNCH_DESC_PROGRAM_MAX] + "..."
+    return text or "<unknown>"
 
 
 def _cmdline_program(cmdline: str) -> str:
     """Return the program-name token of a Windows command line, for log messages.
 
     Best effort: the quoted run when the line starts with a quote, else
-    everything up to the first whitespace, on one line and cut to
-    ``_LAUNCH_DESC_PROGRAM_MAX``.  The arguments are left out on purpose —
-    the POSIX description names the executable only, and command lines
-    routinely carry credentials that don't belong in logs or exception text.
+    everything up to the first whitespace.
     """
     line = cmdline.lstrip()
     if line.startswith('"'):
-        token = line[1:].partition('"')[0]
-    else:
-        token = line.split(None, 1)[0] if line else ""
-    token = " ".join(token.split())
-    if len(token) > _LAUNCH_DESC_PROGRAM_MAX:
-        token = token[:_LAUNCH_DESC_PROGRAM_MAX] + "..."
-    return token or "<unknown>"
+        return _program_text(line[1:].partition('"')[0])
+    return _program_text(line.split(None, 1)[0] if line else "")
+
+
+def _shell_program(command: Any) -> str:
+    """Return the program that an ``os.system`` command starts with, for log messages.
+
+    ``command`` is a line for the shell: ``bytes`` on POSIX, ``str`` on
+    Windows.  Best effort, and rather no name than an argument: the variables
+    set in front of the program (``PGPASSWORD=secret psql ...``) are passed
+    over, and where that cannot be done for certain the program is unknown.
+    A command that is one quoted run as a whole is a command line to
+    ``cmd.exe``, which takes the quotes off, so only its first word counts.
+    """
+    line = _env_text(command) or ""
+    assignments = _SHELL_ASSIGNMENTS.match(line)
+    if assignments is not None:
+        line = line[assignments.end() :]
+    if line.startswith('""'):
+        line = line[1:]  # cmd.exe: ""C:\\Program Files\\x.exe" "an argument""
+    if line.startswith(('"', "'")):
+        run, _, rest = line[1:].partition(line[0])
+        return _program_text(run, None if rest.strip() else [run])
+    word = _SHELL_WORD_END.split(line, maxsplit=1)[0]
+    return _program_text("" if "=" in word else word)
+
+
+def _startfile_target(path: Any) -> str:
+    """Return what an ``os.startfile`` call opens, for log messages.
+
+    A file is named by its path, a URL by its scheme and host: the rest of it
+    can hold credentials, and ``webbrowser.open()`` ends here on Windows.
+    """
+    url = _URL_START.match(_env_text(path) or "")
+    if url is None:
+        return _program_text(path)
+    scheme, slashes, host = url.groups("")
+    shown = scheme + (slashes + host.rpartition("@")[2] if slashes else "")
+    return _program_text(shown if shown == url.string else f"{shown} ...")
 
 
 def _describe_subprocess_launch(event: str, args: tuple[Any, ...]) -> str:
-    """Build a human-readable description of a subprocess launch for logging."""
+    """Build a human-readable description of a subprocess launch for logging.
+
+    It names the program and leaves its arguments out (:func:`_program_text`).
+    """
+    first, second, third = (*args, None, None, None)[:3]
     if event == "subprocess.Popen":
-        exe = args[0] if args else None
-        if exe is None:
+        if first is None and isinstance(second, str):
             # Windows without ``executable=``: the event's executable is None
-            # and only the command line (args[1]) names the program.
-            cmdline = args[1] if len(args) >= 2 else None
-            exe = _cmdline_program(cmdline) if isinstance(cmdline, str) else "<unknown>"
-        return f"subprocess.Popen({exe})"
+            # and only the command line names the program.
+            return f"subprocess.Popen({_cmdline_program(second)})"
+        return f"subprocess.Popen({_program_text(first, second)})"
     if event == "os.system":
-        cmd = args[0] if args else "<unknown>"
-        return f"os.system({cmd!r})"
+        return f"os.system({_shell_program(first)})"
     if event == "os.exec":
-        path = args[0] if args else "<unknown>"
-        return f"os.exec*({path})"
+        return f"os.exec*({_program_text(first, second)})"
     if event == "os.posix_spawn":
-        path = args[0] if args else "<unknown>"
-        return f"os.posix_spawn({path})"
+        return f"os.posix_spawn({_program_text(first, second)})"
     if event == "os.spawn":
-        path = args[1] if len(args) >= 2 else "<unknown>"
-        return f"os.spawn*({path})"
+        return f"os.spawn*({_program_text(second, third)})"
     if event == "os.startfile":
-        path = args[0] if args else "<unknown>"
-        return f"os.startfile({path})"
+        return f"os.startfile({_startfile_target(first)})"
     return f"{event}(...)"
 
 
@@ -2683,7 +3054,8 @@ def _inject_scope_env(frame: Any, new_env: dict[str, Any]) -> bool:
             import ctypes
 
             ctypes.pythonapi.PyFrame_LocalsToFast(ctypes.py_object(frame), ctypes.c_int(0))
-        except Exception:
+        except Exception as exc:
+            _reraise_if_from_a_signal(exc)
             logger.warning(
                 "tethered: scope env injection failed (PyFrame_LocalsToFast)",
                 exc_info=True,
@@ -2714,7 +3086,8 @@ def _env_text(value: Any) -> str | None:
         return value
     try:
         return os.fsdecode(value)
-    except Exception:
+    except Exception as exc:
+        _reraise_if_from_a_signal(exc)
         return None
 
 
@@ -2730,14 +3103,17 @@ def _snapshot_env(env: Any) -> list[tuple[Any, Any]] | None:
     if isinstance(env, (list, tuple)):
         try:
             return [(name, value) for name, _, value in (e.partition(b"=") for e in env)]
-        except Exception:
+        except Exception as exc:
+            _reraise_if_from_a_signal(exc)
             return None
     try:
         return list(env.items())
-    except Exception:
+    except Exception as exc:
+        _reraise_if_from_a_signal(exc)
         try:
             return list(zip(env.keys(), env.values(), strict=True))
-        except Exception:
+        except Exception as again:
+            _reraise_if_from_a_signal(again)
             return None
 
 
@@ -2826,7 +3202,7 @@ def _process_env_differs(payload: str) -> bool:
     and only the interpreter that makes a change sees the audit event for
     it.  Always ``False`` when no policy is locked.
 
-    Never raises (it runs inside the audit hook, where only
+    Raises no error of its own (it runs inside the audit hook, where only
     ``SubprocessBlocked`` should come out of a refused launch): a variable
     that cannot be read is one nothing can be said for, and counts as
     different.
@@ -2835,7 +3211,8 @@ def _process_env_differs(payload: str) -> bool:
         return False
     try:
         inherited = _c_guardian.process_policy_env()
-    except Exception:
+    except Exception as exc:
+        _reraise_if_from_a_signal(exc)
         return True
     return _classify_payload(inherited, payload, payload) not in ("exact", "same-global")
 
@@ -3114,17 +3491,15 @@ def _resolve_fork_exec_launch(args: tuple[Any, ...]) -> tuple[Any, ...]:
 def _describe_launch(event: str, args: tuple[Any, ...], launch_args: tuple[Any, ...]) -> str:
     """Describe a launch for logs, covering the events without a ``subprocess.Popen`` shape."""
     if event in ("_winapi.CreateProcess", "_posixsubprocess.fork_exec"):
-        program = _env_text(launch_args[0]) if launch_args[0] else None
-        if not program:
-            # No executable given: name the program from the command line,
-            # unless that is unusable.  CPython's _winapi.CreateProcess event
-            # does not deliver the real command line (see
-            # _resolve_winapi_launch), so never print it unchecked.
-            cmdline = launch_args[1]
-            program = _cmdline_program(cmdline) if isinstance(cmdline, str) else None
-            if not program or not program.isprintable():
-                program = "<unknown>"
-        return f"{event}({program})"
+        if launch_args[0]:
+            return f"{event}({_program_text(launch_args[0])})"
+        # No executable given: name the program from the command line, unless
+        # that is unusable.  CPython's _winapi.CreateProcess event does not
+        # deliver the real command line (see _resolve_winapi_launch), so
+        # never print it unchecked.
+        cmdline = launch_args[1]
+        usable = isinstance(cmdline, str) and cmdline.isprintable()
+        return f"{event}({_cmdline_program(cmdline) if usable else '<unknown>'})"
     return _describe_subprocess_launch(event, args)
 
 
@@ -3256,8 +3631,8 @@ def _handle_subprocess(
     _has_env, env_value = _extract_subprocess_env(launch_event, launch_args)
 
     # ── The environment the child will actually receive ────────────────
-    # ``payload`` (from the immutable ``_serialized_payload``) is the only
-    # reference; the mutable ``_global_payload_dict`` is not trusted.
+    # ``payload`` (the immutable ``_serialized_payload``) is the only
+    # reference.
     #
     #   - Inherited (``env`` is None, or the route has no env argument): the
     #     child gets the native process environment.  ``os.environ`` shows
@@ -3403,9 +3778,12 @@ def _handle_subprocess(
         logger.warning("tethered: external subprocess launch detected: %s", desc)
         return
 
-    # sp == "block"
-    logger.warning("tethered: blocked external subprocess launch: %s", desc)
-    raise SubprocessBlocked(event, desc)
+    # sp == "block".  A log-only policy refuses nothing: the launch is
+    # reported and goes ahead, as it does under "warn".  (What a lock refuses
+    # to protect itself was refused above, log-only or not.)
+    logger.warning("tethered: %s external subprocess launch: %s", _refusal_verb(cfg.log_only), desc)
+    if not cfg.log_only:
+        raise SubprocessBlocked(event, desc)
 
 
 # Windows reads a path its own way before it looks for the file: ".." is
@@ -3548,7 +3926,8 @@ def _path_matches_pth(
         entry = os.path.join(directory, last)
         found = os.stat(entry, dir_fd=dir_fd) if relative_to_fd else os.stat(entry)
         return found.st_ino != 0 and os.path.samestat(found, os.stat(cached))
-    except (OSError, ValueError, NotImplementedError):
+    except (OSError, ValueError, NotImplementedError) as exc:
+        _reraise_if_from_a_signal(exc)  # (a TimeoutError is an OSError)
         return False
 
 
@@ -3718,25 +4097,78 @@ def _install_hook() -> None:
     then stays ``False`` and a later call tries again.
 
     The fork handler is registered first (:func:`_watch_forks`): this is
-    where a ``scope()`` takes the first of the locks it resets.
+    where a ``scope()`` takes the first of the locks it resets.  A scope
+    entered once the hook is installed takes none.
     """
-    global _hook_installed
     if _fork_handler_pending:
         _watch_forks()
-    with _state_lock:
-        if _hook_installed:
-            return
-        answers: list[bool] = []
+    if not _hook_installed:
+        _holding(_state_lock, _add_hook)
+
+
+def _add_hook() -> None:
+    """What :func:`_install_hook` does the first time, with ``_state_lock`` held."""
+    global _hook_installed
+    if _hook_installed:
+        return
+    answers: list[bool] = []
+    sys.audit(_HOOK_PROBE_EVENT, answers)
+    # (The flag is asked last: a signal handler that has entered a scope since
+    # the probe has been in here, on the same thread, and has added the hook.)
+    if not answers and not _hook_installed:
+        sys.addaudithook(_audit_hook)
         sys.audit(_HOOK_PROBE_EVENT, answers)
         if not answers:
-            sys.addaudithook(_audit_hook)
-            sys.audit(_HOOK_PROBE_EVENT, answers)
-            if not answers:
-                raise RuntimeError(_HOOK_REFUSED_MSG)
-        _hook_installed = True
+            raise RuntimeError(_HOOK_REFUSED_MSG)
+    _hook_installed = True
 
 
 # ── Context-local scope ───────────────────────────────────────────
+
+
+async def _await_in_scope(scope_cfg: _ScopeConfig, call: Callable[[], Any]) -> Any:
+    """Await what ``call()`` returns, with ``scope_cfg`` in force from the call to its end.
+
+    What a decorated coroutine function runs, and what a coroutine that a
+    decorated plain function returned is wrapped in (:func:`_cover_coroutine`).
+    The scope is entered in the context that awaits it.
+    """
+    _install_hook()
+    if _uvloop_warning_pending:
+        _warn_if_uvloop()
+    entry = _ScopeConfig._make(scope_cfg)
+    entered = False
+    try:
+        _push_scope(entry)
+        entered = True
+        logger.debug("tethered: entered %s", scope_cfg.label)
+        return await call()
+    finally:
+        try:
+            _pop_scope(entry, entered=entered)
+        except BaseException:
+            _pop_scope(entry, entered=False)
+            raise
+        logger.debug("tethered: exited %s", scope_cfg.label)
+
+
+def _cover_coroutine(scope_cfg: _ScopeConfig, coro: Any) -> Any:
+    """Return a coroutine that runs ``coro`` inside ``scope_cfg``, to be awaited in its place.
+
+    It goes by the name of ``coro`` in task names, tracebacks of asyncio and
+    warnings.  One that is dropped or cancelled before its first step never
+    gets to ``coro``, for which Python would then warn as well ("was never
+    awaited"), so ``coro`` is closed with it if it has not started.
+    """
+
+    def close_unstarted() -> None:
+        if inspect.getcoroutinestate(coro) == inspect.CORO_CREATED:
+            coro.close()
+
+    covered = _await_in_scope(scope_cfg, lambda: coro)
+    covered.__name__, covered.__qualname__ = coro.__name__, coro.__qualname__
+    weakref.finalize(covered, close_unstarted).atexit = False
+    return covered
 
 
 class scope:
@@ -3864,10 +4296,16 @@ class scope:
         _install_hook()
         if _uvloop_warning_pending:
             _warn_if_uvloop()
-        _push_scope(self._scope_cfg)
-        self._entered = True
-        logger.debug("tethered: entered %s", self._scope_cfg.label)
-        return self
+        try:
+            _push_scope(self._scope_cfg)
+            self._entered = True
+            logger.debug("tethered: entered %s", self._scope_cfg.label)
+            return self
+        except BaseException:
+            # Python does not call __exit__ when __enter__ raises.
+            self._entered = False
+            _pop_scope(self._scope_cfg, entered=False)
+            raise
 
     def __exit__(
         self,
@@ -3876,11 +4314,22 @@ class scope:
         exc_tb: Any,
     ) -> None:
         self._entered = False
-        _pop_scope(self._scope_cfg)
+        try:
+            _pop_scope(self._scope_cfg)
+        except BaseException:
+            _pop_scope(self._scope_cfg, entered=False)
+            raise
         logger.debug("tethered: exited %s", self._scope_cfg.label)
 
     def __call__(self, fn: Callable[..., Any]) -> Callable[..., Any]:
-        """Use as a decorator on sync or async functions."""
+        """Use as a decorator on sync or async functions.
+
+        The scope covers the body of a function and the run of a coroutine:
+        that of a coroutine function, and one that a plain callable returns
+        (a coroutine function under another decorator, an object with an
+        ``async def __call__``), which is awaited as before.  Anything else a
+        function returns is handed on as it is: a generator, a ``Future``.
+        """
         if inspect.isgeneratorfunction(fn) or inspect.isasyncgenfunction(fn):
             msg = (
                 "tethered.scope cannot decorate generator or async generator functions: "
@@ -3898,16 +4347,7 @@ class scope:
 
             @functools.wraps(fn)
             async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
-                _install_hook()
-                if _uvloop_warning_pending:
-                    _warn_if_uvloop()
-                _push_scope(scope_cfg)
-                logger.debug("tethered: entered %s", scope_cfg.label)
-                try:
-                    return await fn(*args, **kwargs)
-                finally:
-                    _pop_scope(scope_cfg)
-                    logger.debug("tethered: exited %s", scope_cfg.label)
+                return await _await_in_scope(scope_cfg, lambda: fn(*args, **kwargs))
 
             return async_wrapper
 
@@ -3916,13 +4356,26 @@ class scope:
             _install_hook()
             if _uvloop_warning_pending:
                 _warn_if_uvloop()
-            _push_scope(scope_cfg)
-            logger.debug("tethered: entered %s", scope_cfg.label)
+            entry = _ScopeConfig._make(scope_cfg)
+            entered = False
             try:
-                return fn(*args, **kwargs)
+                _push_scope(entry)
+                entered = True
+                logger.debug("tethered: entered %s", scope_cfg.label)
+                result = fn(*args, **kwargs)
             finally:
-                _pop_scope(scope_cfg)
+                try:
+                    _pop_scope(entry, entered=entered)
+                except BaseException:
+                    _pop_scope(entry, entered=False)
+                    raise
                 logger.debug("tethered: exited %s", scope_cfg.label)
+            # Calling a coroutine function only creates the coroutine, and
+            # ``fn`` need not look like one to return one: its body has not
+            # run yet, so the scope goes with it.
+            if inspect.iscoroutine(result):
+                return _cover_coroutine(scope_cfg, result)
+            return result
 
         return sync_wrapper
 
@@ -4015,7 +4468,10 @@ def _build_integrity_snapshot(cfg: _Config) -> list[tuple[object, str, int]]:
       their code uses — a module global called ``isinstance`` would shadow
       the builtin for that module only;
     - the exact class and every slot of the active ``_Config`` and of its
-      ``AllowPolicy``.
+      ``AllowPolicy``;
+    - the C guardian's module class and every function of the module: what
+      :func:`_lookup_addresses` and :func:`_is_own_lookup` go by, what reads
+      the process environment, what is handed the token.
 
     Not covered, by design: the contents of mutable containers (the
     IP-to-hostname map is written on every lookup), function defaults and
@@ -4064,6 +4520,16 @@ def _build_integrity_snapshot(cfg: _Config) -> list[tuple[object, str, int]]:
         entries.append((obj, "__class__", _PIN_TYPE))
         entries += ((obj, slot, _PIN_ATTR) for slot in cls.__slots__)
 
+    # A module's functions can be rebound like any attribute, and a module's
+    # class exchanged for one that answers in their place.
+    if _c_guardian is not None:
+        entries.append((_c_guardian, "__class__", _PIN_TYPE))
+        entries += (
+            (_c_guardian, name, _PIN_ATTR)
+            for name, value in vars(_c_guardian).items()
+            if isinstance(value, types.BuiltinFunctionType)
+        )
+
     return entries
 
 
@@ -4100,11 +4566,9 @@ def _is_idempotent_reactivation(requested_payload: str) -> bool:
 
     ``requested_payload`` is the canonical serialized payload of the
     requested policy (what ``_build_env_payload(global, ())`` returns).  It
-    is compared with the active config's ``_serialized_payload`` — an
-    immutable ``str`` — not with the mutable ``_global_payload_dict``,
-    whose contents can be edited in place without changing any pinned
-    identity.  Comparing JSON text is also exact about types: ``0`` is not
-    ``false``.
+    is compared with the active config's ``_serialized_payload``, an
+    immutable ``str`` whose identity the guardian pins.  Comparing JSON text
+    is also exact about types: ``0`` is not ``false``.
 
     Caller must hold ``_lifecycle_lock``.
     """
@@ -4175,10 +4639,12 @@ def activate(
             (the dep-shells-out-to-curl signal you'd want for supply-chain
             visibility).  ``"allow"`` — silent (set this if your workload
             legitimately shells out frequently and the warnings are noise).
-            ``"block"`` — refuse all external launches.  ``activate()`` first
-            calls ``platform.platform()``, whose first call runs ``uname -p``
-            (``cmd.exe /c ver`` on Windows with Python 3.11), so that later
-            calls, which use its answer, launch nothing.
+            ``"block"`` — refuse all external launches (with ``log_only``,
+            log them as ``would block`` and let them go ahead).
+            ``activate()`` first calls ``platform.platform()``, whose first
+            call may run a program (``uname -p``, on Windows ``cmd.exe /c
+            ver``), so that later calls, which use its answer, launch
+            nothing.
 
     Raises:
         RuntimeError: If ``locked=True`` but the C guardian extension is
@@ -4202,7 +4668,8 @@ def activate(
             if ``external_subprocess_policy`` is not a recognized value, or
             if the policy cannot be published to child processes because
             its serialized form does not fit in an environment variable
-            (Windows limits one to 32,767 characters).
+            (Windows limits one to 32,767 characters, Linux to 32 memory
+            pages, 131,072 bytes with pages of 4 KiB).
         TetheredLocked: If a locked policy is active, the correct
             ``lock_token`` is not provided, and the requested policy
             differs from the active one.  Re-activating with an identical
@@ -4268,7 +4735,6 @@ def activate(
         locked=locked,
         external_subprocess_policy=external_subprocess_policy,
         _serialized_payload=serialized_payload,
-        _global_payload_dict=global_payload_dict,
         _pth_path=pth_path,
         _local_hostname=local_hostname,
     )
@@ -4296,7 +4762,7 @@ def activate(
     )
 
     # (The try around the with: see _activation_claim.)
-    held = _activation_claim.held()
+    held, owned = _activation_claim.held(), _lifecycle_lock._is_owned()
     try:
         with _lifecycle_lock, _activation_claim:
             # The C guardian owns the lock: a locked policy exists only while
@@ -4315,11 +4781,12 @@ def activate(
                 if not _c_guardian.verify():
                     raise TetheredLocked(_TAMPERED_POLICY_MSG)
 
-            # Under "block", the program the platform module runs the first
-            # time it is asked about the machine would be refused for the
-            # life of the process: it runs now, before the policy is in place
-            # (see _warm_platform_cache).  A log-only policy refuses nothing.
-            if external_subprocess_policy == "block" and not log_only and _PLATFORM_RUNS_A_PROGRAM:
+            # Under "block", the program the platform module may run the
+            # first time it is asked about the machine would be refused for
+            # the life of the process: it runs now, before the policy is in
+            # place (see _warm_platform_cache).  A log-only policy refuses
+            # nothing.
+            if external_subprocess_policy == "block" and not log_only:
                 _warm_platform_cache()
 
             # Everything that can fail comes before anything is committed.
@@ -4335,16 +4802,20 @@ def activate(
                 # (Fork-mode children inherit tethered state through the
                 # fork() copy.)  This write is the step most likely to fail —
                 # Windows limits a variable to 32,767 characters — and, unlike
-                # the commit, it can be undone, so it goes first.
+                # the commit, it can be undone, so it goes first.  On Linux
+                # the write would succeed and every launch after it fail, so
+                # the size is checked ahead of it.
                 try:
+                    _refuse_unlaunchable_payload(serialized_payload)
                     _propagate_policy_to_env(cfg)
                 except ValueError as exc:
                     msg = (
                         f"tethered: activate() failed — the policy could not be written to "
                         f"the {_CHILD_POLICY_ENV} environment variable for child processes "
                         f"({exc}). The serialized policy is {len(serialized_payload)} "
-                        f"characters long; Windows limits an environment variable to 32,767. "
-                        f"Nothing was changed. Shorten the allow list, for example by "
+                        f"characters long; Windows limits an environment variable to 32,767 "
+                        f"characters, Linux to 32 memory pages (131,072 bytes with pages of "
+                        f"4 KiB). Nothing was changed. Shorten the allow list, for example by "
                         f"aggregating address ranges."
                     )
                     raise ValueError(msg) from exc
@@ -4374,11 +4845,11 @@ def activate(
             # thread that has looked a name up and is about to connect
             # would be refused the address it was just given.
             if previous is None or previous._serialized_payload != serialized_payload:
-                with _ip_map_lock:
-                    _ip_to_hostname.clear()
-                    _allowed_hostnames.clear()
+                _holding(_ip_map_lock, _forget_names)
     finally:
         _activation_claim.restore(held)
+        if not owned:
+            _let_go(_lifecycle_lock)
 
     # Surface a warning if no auto-propagation hook is in a directory that
     # site.py processes (see _compute_pth_path).  Without it, Python children
@@ -4477,7 +4948,7 @@ def deactivate(*, lock_token: object | None = None) -> None:
     # is the whole process's.
     _load_guardian()
     # (The try around the with: see _activation_claim.)
-    held = _activation_claim.held()
+    held, owned = _activation_claim.held(), _lifecycle_lock._is_owned()
     try:
         with _lifecycle_lock, _activation_claim:
             # The C guardian owns the lock (see activate()); without the
@@ -4503,11 +4974,11 @@ def deactivate(*, lock_token: object | None = None) -> None:
                     _restore_policy_env(previous, previous_env)
                 raise
 
-            with _ip_map_lock:
-                _ip_to_hostname.clear()
-                _allowed_hostnames.clear()
+            _holding(_ip_map_lock, _forget_names)
     finally:
         _activation_claim.restore(held)
+        if not owned:
+            _let_go(_lifecycle_lock)
 
     logger.info("tethered: deactivated")
 
@@ -4542,7 +5013,8 @@ def _join_locked(payload: str) -> None:
     that of a locked policy.  ``_config`` is bound only by a successful join.
     """
     _load_guardian()
-    if _c_guardian is None:
+    guardian = _c_guardian
+    if guardian is None:
         msg = "tethered: joining a locked policy requires the C guardian extension"
         raise RuntimeError(msg)
 
@@ -4574,15 +5046,17 @@ def _join_locked(payload: str) -> None:
         locked=True,
         external_subprocess_policy=external_subprocess_policy,
         _serialized_payload=_build_env_payload(global_payload_dict, ()),
-        _global_payload_dict=global_payload_dict,
         _pth_path=_compute_pth_path(),
         _local_hostname=_capture_local_hostname(),
     )
-    with _lifecycle_lock:
+
+    def join() -> None:
         _install_hook()
         # The guardian binds _config itself, in one step with its own state
         # (see activate()).
-        _c_guardian.join(globals(), cfg, _build_integrity_snapshot(cfg))
+        guardian.join(globals(), cfg, _build_integrity_snapshot(cfg))
+
+    _holding(_lifecycle_lock, join)
     logger.info(
         "tethered: joined the locked policy of this process with %d rules (log_only=%s)",
         len(allow),
@@ -4638,9 +5112,9 @@ def _serialize_allow_list(policy: AllowPolicy) -> list[str]:
     dump can differ between the parent that serialized a payload and the
     spawn-mode child that rebuilds its canonical payload from it.  The
     locked-mode payload-integrity check in :func:`_handle_subprocess`
-    compares ``allow`` lists order-sensitively (dict equality), so the
-    serialization must be reproducible across interpreters: sort the
-    combined list.  Sorting is round-trip stable — every entry is a
+    compares the canonical JSON text of the two, in which the order of
+    ``allow`` counts, so the serialization must be reproducible across
+    interpreters: sort the combined list.  Sorting is round-trip stable — every entry is a
     normalized string, so parse → re-serialize yields the identical list.
 
     ``AllowPolicy`` strips exactly one trailing dot from a rule's host
@@ -4669,6 +5143,15 @@ def _serialize_allow_list(policy: AllowPolicy) -> list[str]:
 # the same policy.  Fork-mode children inherit tethered state directly via
 # the OS fork() copy and don't need this env var.
 _CHILD_POLICY_ENV = "_TETHERED_CHILD_POLICY"
+
+# The longest string, "NAME=value" and its terminating NUL, that Linux hands
+# to a new process: 32 pages (``MAX_ARG_STRLEN``, execve(2)), 131,072 bytes
+# where a page is 4 KiB.  Setting a longer variable works, and every
+# ``execve()`` that would pass it on then fails with ``E2BIG``.  ``None`` where
+# there is no such limit: macOS and the BSDs limit the arguments and the
+# environment as a whole, and on Windows it is the assignment that fails.
+# (Tests set it.)
+_ENV_STRING_LIMIT: int | None = os.sysconf("SC_PAGE_SIZE") * 32 if sys.platform == "linux" else None
 
 # Windows environment names are case-insensitive: every case variant of the
 # policy key is the same variable to the child.
@@ -4781,11 +5264,8 @@ def _canonical_payload(cfg: _Config) -> str:
 
     ``cfg._serialized_payload`` — an immutable ``str`` whose identity the C
     guardian protects in locked mode — is the source of truth for everything
-    tethered compares a launch environment against or writes into one.  The
-    mutable ``cfg._global_payload_dict`` is never consulted: code in the
-    process can alter its contents without changing its identity.  A config
-    built without the serialized field gets the payload rebuilt from its
-    fields.
+    tethered compares a launch environment against or writes into one.  A
+    config built without that field gets the payload rebuilt from its others.
     """
     return cfg._serialized_payload or _build_env_payload(_build_child_policy_payload(cfg), ())
 
@@ -4820,7 +5300,8 @@ def _is_bootstrap_file(path: str) -> bool:
     try:
         with open(path, "rb") as file:
             data = file.read(_PTH_READ_LIMIT + 1)
-    except (OSError, SubprocessBlocked):
+    except (OSError, SubprocessBlocked) as exc:
+        _reraise_if_from_a_signal(exc)  # (a TimeoutError is an OSError)
         # Not there, not readable — or the read itself was refused: a locked
         # policy that has failed its integrity check is refused every
         # operation on this file, reading included.  That refusal is not
@@ -4957,18 +5438,12 @@ def _capture_local_hostname() -> str:
     """
     try:
         raw = _csocket.gethostname()
-    except Exception:  # pragma: no cover — defensive; gethostname rarely raises
+    except Exception as exc:  # pragma: no cover — defensive; gethostname rarely raises
+        _reraise_if_from_a_signal(exc)
         return ""
     if not isinstance(raw, str) or not raw:  # pragma: no cover — defensive
         return ""
     return _normalize_host(raw)
-
-
-# Whether the platform module runs a program the first time it is asked about
-# the machine: ``uname -p`` outside Windows, ``cmd.exe /c ver`` on Windows with
-# Python 3.11.  From 3.12 Windows is asked through WMI, which launches nothing
-# and takes a tenth of a second, so it is not asked there.  Tests flip it.
-_PLATFORM_RUNS_A_PROGRAM = sys.platform != "win32" or sys.version_info < (3, 12)
 
 
 def _warm_platform_cache() -> None:
@@ -4982,13 +5457,36 @@ def _warm_platform_cache() -> None:
     the process, so asked here it launches nothing later.  A policy that is
     already in place judges this launch like any other, and whatever goes
     wrong leaves the module as it was without this call.
+
+    Windows is not left out from Python 3.12 on, where the module asks WMI
+    first and launches nothing when that answers: a query that fails, as it
+    does with a timeout on a loaded machine, makes it run ``cmd.exe /c ver``
+    after all.  The queries take about a tenth of a second, in every process
+    that puts a "block" policy in place.
     """
     import platform  # imported here: only a "block" policy needs it
 
     try:
         platform.platform()
     except Exception as exc:
+        _reraise_if_from_a_signal(exc)
         logger.debug("tethered: platform.platform() was not answered before the policy: %r", exc)
+
+
+def _refuse_unlaunchable_payload(payload: str) -> None:
+    """Raise ``ValueError`` for a payload with which no process could be started.
+
+    For ``activate()`` alone, before it writes the variable, on Linux: see
+    :data:`_ENV_STRING_LIMIT`.  Windows raises a ``ValueError`` of its own at
+    the write.
+    """
+    size = len(f"{_CHILD_POLICY_ENV}={payload}") + 1  # (JSON as written here is ASCII)
+    if _ENV_STRING_LIMIT is not None and size > _ENV_STRING_LIMIT:
+        msg = (
+            f"it would take {size:,} bytes, and this system starts no process with an "
+            f"environment variable of more than {_ENV_STRING_LIMIT:,}"
+        )
+        raise ValueError(msg)
 
 
 def _propagate_policy_to_env(cfg: _Config) -> None:
@@ -5003,12 +5501,13 @@ def _propagate_policy_to_env(cfg: _Config) -> None:
     is publishing and committing a policy.
     """
     global _env_dirty
-    token = _in_env_sync.set(True)
+    outer = _in_env_sync.get()
     try:
+        _in_env_sync.set(True)
         _env_dirty = False
         os.environ[_CHILD_POLICY_ENV] = _canonical_payload(cfg)
     finally:
-        _in_env_sync.reset(token)
+        _in_env_sync.set(outer)
 
 
 def _reassert_policy_env(cfg: _Config) -> None:
@@ -5033,13 +5532,15 @@ def _reassert_policy_env(cfg: _Config) -> None:
     refuses this launch, like every later launch from this interpreter.
     """
     # (The try around the with: see _activation_claim.)
-    held = _activation_claim.held()
+    held, owned = _activation_claim.held(), _lifecycle_lock._is_owned()
     try:
         with _lifecycle_lock, _activation_claim:
             if _config is cfg:
                 _propagate_policy_to_env(cfg)
     finally:
         _activation_claim.restore(held)
+        if not owned:
+            _let_go(_lifecycle_lock)
 
 
 def _clear_policy_from_env() -> None:
@@ -5049,9 +5550,10 @@ def _clear_policy_from_env() -> None:
     :func:`_propagate_policy_to_env`.
     """
     global _env_dirty
-    token = _in_env_sync.set(True)
+    outer = _in_env_sync.get()
     try:
+        _in_env_sync.set(True)
         _env_dirty = False
         os.environ.pop(_CHILD_POLICY_ENV, None)
     finally:
-        _in_env_sync.reset(token)
+        _in_env_sync.set(outer)

@@ -91,7 +91,17 @@ jobs:
       # No coverage threshold (pyproject.toml sets one, hence the 0): branches
       # that depend on the version may be taken differently on a release that
       # is not supported yet.  The report still shows what was not run.
+      #
+      # pytest-asyncio up to 1.5.0, the one uv.lock holds, calls
+      # asyncio.get_event_loop_policy() from a fixture every test uses, and
+      # Python 3.16 has removed that function: every test then errors before
+      # it starts, and the run says nothing about tethered.  The 2.0 series
+      # does not call it.  This job alone puts its first pre-release on top of
+      # the locked environment.  Drop --with once uv.lock holds a release of
+      # pytest-asyncio that supports this Python.
       - name: Run the tests
         run: >-
-          uv run pytest tests/ -v -n auto
+          uv run --with "pytest-asyncio==$NEXT_PYTEST_ASYNCIO" pytest tests/ -v -n auto
           --cov=src/tethered --cov-report=term-missing --cov-fail-under=0
+        env:
+          NEXT_PYTEST_ASYNCIO: "2.0.0a1"

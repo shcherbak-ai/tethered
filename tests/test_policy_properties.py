@@ -44,6 +44,8 @@ _port = st.integers(min_value=0, max_value=65535)
 class TestNormalizeHostInvariants:
     @given(st.text(min_size=1, max_size=253))
     def test_strips_outer_whitespace(self, host):
+        """Except next to a "%", where it tells a host from a scoped address (see below)."""
+        assume("%" not in host)
         result = _normalize_host(host)
         assert result == result.strip()
 
@@ -54,8 +56,53 @@ class TestNormalizeHostInvariants:
             assert result == result.lower()
 
 
+# What a host with a "%" can be mistaken for: a name or an address that the
+# policy below allows, in front of the "%" or anywhere else in the text.
+_around_percent = st.one_of(
+    st.sampled_from(["", " ", "\t", ":", ".", "::", "[", "]", "%", "\u00e9", "\u3002"]),
+    st.sampled_from(["localhost", "host.example", "x.evil.test", "eth0", "1", "25"]),
+    st.ip_addresses().map(str),
+)
+_host_with_percent = st.builds(
+    lambda before, after: "".join(before) + "%" + "".join(after),
+    st.lists(_around_percent, max_size=3),
+    st.lists(_around_percent, max_size=3),
+)
+
+
+def _is_scoped_address(host):
+    """An IPv6 address with a scope ID, all of it ASCII (the resolver gets IDNA otherwise)."""
+    try:
+        return host.isascii() and ipaddress.IPv6Address(host).scope_id is not None
+    except ValueError:
+        return False
+
+
+class TestPercentSign:
+    """Text after a "%" is dropped only where it is the scope ID of an IPv6 address.
+
+    The resolver is given the whole host, so a policy that allows every address,
+    localhost and the names in it still allows no host with a "%" but these.
+    """
+
+    @given(host=_host_with_percent, port=st.none() | _port)
+    def test_only_a_scoped_address_is_allowed(self, host, port):
+        policy = AllowPolicy(["0.0.0.0/0", "::/0", "localhost", "host.example"])
+        assert policy.is_allowed(host, port) is _is_scoped_address(host)
+
+    @given(host=_host_with_percent)
+    def test_anything_else_is_matched_to_the_last_character(self, host):
+        policy = AllowPolicy(["*.example.com"], allow_localhost=False)
+        assert policy.is_allowed(f"{host}.evil.test") is False
+        host = f"{host}.example.com"
+        has_whitespace = any(c.isspace() for c in host)
+        assert policy.is_allowed(host) is not (_is_scoped_address(host) or has_whitespace)
+
+
 class TestCouldBeIpSound:
     """Soundness: every value ``ipaddress.ip_address`` accepts must pass the prefilter.
+
+    A scope ID apart: ``_strip_scope_id`` has taken it off by then.
 
     ``is_allowed`` uses ``_could_be_ip`` to decide whether to take the IP path
     or the hostname path. If a real IP slipped through as False, it would be
@@ -113,6 +160,13 @@ class TestCidrMembership:
         assert policy._has_any_port_rule(str(query)) is (query in network)
 
 
+def _in_ipv6(network):
+    """Return an IPv6 network as it is, an IPv4 one as the IPv4-mapped forms of its addresses."""
+    if network.version == 6:
+        return network
+    return ipaddress.ip_network(f"::ffff:{network.network_address}/{96 + network.prefixlen}")
+
+
 class TestNetworkRuleRepresentation:
     """A network rule keeps integers; ``network`` rebuilds the ``ipaddress`` object."""
 
@@ -139,8 +193,9 @@ class TestNetworkRuleRepresentation:
     @given(
         rule_addr=st.ip_addresses(),
         rule_fraction=st.floats(min_value=0, max_value=1),
-        # None reuses the rule's address, so that nested blocks come up often.
-        scope_addr=st.none() | st.ip_addresses(),
+        # None reuses the rule's address, so that nested blocks come up often,
+        # and "mapped" its other form where it has one.
+        scope_addr=st.sampled_from([None, "mapped"]) | st.ip_addresses(),
         scope_fraction=st.floats(min_value=0, max_value=1),
         rule_port=st.none() | st.sampled_from([80, 443]),
         scope_port=st.none() | st.sampled_from([80, 443]),
@@ -148,8 +203,15 @@ class TestNetworkRuleRepresentation:
     def test_cidr_overlap_agrees_with_ipaddress(
         self, rule_addr, rule_fraction, scope_addr, scope_fraction, rule_port, scope_port
     ):
-        """The scope-overlap check compares integers; ``ipaddress.overlaps`` is the reference."""
-        scope_addr = rule_addr if scope_addr is None else scope_addr
+        """The scope-overlap check compares integers; ``ipaddress.overlaps`` is the reference.
+
+        An IPv4 network meets an IPv6 one with the IPv4-mapped forms of its
+        addresses, and no IPv6 network covers it.
+        """
+        if scope_addr == "mapped" and rule_addr.version == 4:
+            scope_addr = ipaddress.ip_address(f"::ffff:{rule_addr}")
+        elif scope_addr in (None, "mapped"):
+            scope_addr = rule_addr
         rule_net = ipaddress.ip_network(
             f"{rule_addr}/{round(rule_fraction * rule_addr.max_prefixlen)}", strict=False
         )
@@ -162,9 +224,13 @@ class TestNetworkRuleRepresentation:
         policy = AllowPolicy([rule_text])
 
         ports_disjoint = None not in (rule_port, scope_port) and rule_port != scope_port
-        if not scope_net.overlaps(rule_net) or ports_disjoint:
+        meets, met = scope_net, rule_net
+        if scope_net.version != rule_net.version:
+            meets, met = _in_ipv6(scope_net), _in_ipv6(rule_net)
+        coverable = scope_net.version >= rule_net.version
+        if not meets.overlaps(met) or ports_disjoint:
             expected = "none"
-        elif scope_net.prefixlen >= rule_net.prefixlen and scope_port == rule_port:
+        elif meets.prefixlen >= met.prefixlen and coverable and scope_port == rule_port:
             expected = "full"
         else:
             expected = "partial"
@@ -238,6 +304,103 @@ class TestMayMatchAddressTextIsSound:
         assert _may_match_address_text(pattern) is True
 
 
+# A small world for the overlap of a scope rule with a policy.  For every rule
+# below there is a name or an address inside it and one outside, and a port (9)
+# that no rule names.
+_WORLD_NAMES = (
+    "a.example.com",
+    "b.example.com",
+    "a.x.example.com",
+    "b.x.example.com",
+    "other.test",
+)
+_WORLD_IPV4 = ("10.1.2.3", "10.1.9.9", "10.9.9.9", "192.0.2.1", "198.51.100.1")
+# A connection can name an IPv4 address in its IPv4-mapped form.
+_WORLD_ADDRESSES = (
+    *_WORLD_IPV4,
+    *(f"::ffff:{address}" for address in _WORLD_IPV4),
+    "2001:db8::1",
+    "2001:db8::2",
+    "2001:db9::1",
+)
+_WORLD_PORTS = (80, 443, 9)
+_name_rules = ("a.example.com", "a.x.example.com", "*.example.com", "*.x.example.com", "other.test")
+_address_rules = (
+    "10.0.0.0/8",
+    "10.1.0.0/16",
+    "10.1.2.3",
+    "192.0.2.1",
+    "0.0.0.0/0",
+    "[::ffff:10.0.0.0]/104",
+    "[::ffff:10.1.0.0]/112",
+    "[::ffff:10.1.2.3]",
+    "[::ffff:0:0]/96",
+    "[2001:db8::]/32",
+    "[2001:db8::1]",
+    "[::]/0",
+)
+
+
+def _with_port(rules):
+    return st.builds(
+        lambda rule, port: rule if port is None else f"{rule}:{port}",
+        st.sampled_from(rules),
+        st.sampled_from([None, 80, 443]),
+    )
+
+
+class TestRuleOverlapIsSound:
+    """What ``_check_rule_overlap`` says other than "unknown" holds for every connection.
+
+    A connection goes to an address, and it is known by a name if the policy let
+    that name be looked up; a layer allows it by the name or by the address.  The
+    localhost allowance is left out, as ``_address_rule_ports`` leaves it out.
+    """
+
+    @given(
+        global_allow=st.lists(
+            _with_port((*_name_rules, *_address_rules, "10.1.2.*")), min_size=1, max_size=4
+        ),
+        by_name=st.booleans(),
+        data=st.data(),
+    )
+    def test_against_every_connection_of_a_small_world(self, global_allow, by_name, data):
+        scope_rule = data.draw(_with_port(_name_rules if by_name else _address_rules))
+        policy = AllowPolicy(global_allow, allow_localhost=False)
+        scope = AllowPolicy([scope_rule], allow_localhost=False)
+        overlap = policy._check_rule_overlap(scope._parsed_rules[0])
+
+        def allowed_by_policy(name, address, port):
+            return policy.is_allowed(address, port) or (
+                name is not None and policy.is_allowed(name, port)
+            )
+
+        # What the scope rule allows, by its own kind of host, and for each of
+        # these the connections that can be made to it under the policy.
+        looked_up = [name for name in _WORLD_NAMES if policy.is_allowed(name)]
+        reached = {}
+        for host in _WORLD_NAMES if by_name else _WORLD_ADDRESSES:
+            for port in _WORLD_PORTS:
+                if not scope.is_allowed(host, port):
+                    continue
+                if by_name:
+                    connections = [(host, a, port) for a in _WORLD_ADDRESSES if host in looked_up]
+                else:
+                    connections = [(name, host, port) for name in (None, *looked_up)]
+                reached[host, port] = [allowed_by_policy(*c) for c in connections]
+
+        assert reached
+        if overlap == "full":
+            assert all(allowed and all(allowed) for allowed in reached.values())
+        elif overlap == "none":
+            assert not any(any(allowed) for allowed in reached.values())
+        elif overlap == "partial":
+            assert any(any(allowed) for allowed in reached.values())
+            assert not all(any(allowed) for allowed in reached.values())
+        else:
+            assert overlap == "unknown"
+
+
 class TestPortRestriction:
     @given(rule_port=_port, query_port=_port)
     def test_port_must_match_for_restricted_rule(self, rule_port, query_port):
@@ -295,24 +458,25 @@ def _is_accepted(rule: str) -> bool:
     return True
 
 
-def _bracketed(addr, prefix, port):
+def _bracketed(addr, prefix, port, gap):
     text = f"[{addr}]"
     if prefix is not None:
         text += f"/{prefix}"
     if port is not None:
-        text += f":{port}"
+        text += f"{gap}:{port}"
     return text
 
 
-def _decorate(core, port, dots, upper, pad):
+def _decorate(core, port, gap, dots, upper, pad):
     text = core + "." * dots
     if port is not None:
-        text = f"{text}:{port}"
+        text = f"{text}{gap}:{port}"
     if upper:
         text = text.upper()
     return f"{pad}{text}{pad}"
 
 
+_gap = st.sampled_from(["", " "])  # between the host and the port
 _pattern_label = st.one_of(_label, st.sampled_from(["*", "?", "a*", "*b", "[ab]", "[!a]", "[0-9]"]))
 _address_and_prefix = st.ip_addresses().flatmap(
     lambda addr: st.tuples(st.just(addr), st.one_of(st.none(), st.integers(0, addr.max_prefixlen)))
@@ -323,7 +487,12 @@ _rule_core = st.one_of(
     # Unbracketed addresses and CIDR ranges.
     _address_and_prefix.map(lambda ap: str(ap[0]) if ap[1] is None else f"{ap[0]}/{ap[1]}"),
     # Bracketed addresses and CIDR ranges, with and without a port.
-    st.builds(lambda ap, port: _bracketed(*ap, port), _address_and_prefix, st.none() | _port),
+    st.builds(
+        lambda ap, port, gap: _bracketed(*ap, port, gap),
+        _address_and_prefix,
+        st.none() | _port,
+        _gap,
+    ),
 )
 # Well-formed rules in every spelling the parser normalizes (port, FQDN dots,
 # case, padding), plus short strings over the syntax characters: whatever the
@@ -333,6 +502,7 @@ _accepted_rule = st.one_of(
         _decorate,
         _rule_core,
         st.none() | _port,
+        _gap,
         st.integers(0, 2),
         st.booleans(),
         st.sampled_from(["", " "]),

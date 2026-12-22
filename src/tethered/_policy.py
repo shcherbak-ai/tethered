@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import fnmatch
 import ipaddress
 import logging
@@ -65,14 +66,17 @@ def _could_be_ip(host: str) -> bool:
     """Fast heuristic: could ``host`` be an IP address?
 
     IPv4 starts with a digit. IPv6 contains ``:`` and starts with a hex
-    digit or ``:``.
+    digit or ``:``.  A host that holds a ``%`` is none: a scope ID has been
+    taken off by then (:func:`_strip_scope_id`), so the ``%`` belongs to
+    something that is not an address, and ``ipaddress`` would accept any text
+    behind it.
     """
     if not host:
         return False
     c = host[0]
     if c.isdigit() or c == ":":
-        return True
-    return ":" in host and c in "abcdefABCDEF"
+        return "%" not in host
+    return ":" in host and c in "abcdefABCDEF" and "%" not in host
 
 
 def _validate_port(port: int) -> int:
@@ -145,7 +149,7 @@ class AllowPolicy:
             if _has_port_suffix(rule):
                 rule_part, port_str = rule.rsplit(":", 1)
                 port = _validate_port(int(port_str))
-                rule = rule_part
+                rule = rule_part.rstrip()  # "HOST :PORT" is "HOST:PORT"
 
             # Strip exactly one trailing dot (FQDN form) from the host part.
             # This runs after the port split so that "api.example.com.:443"
@@ -158,6 +162,13 @@ class AllowPolicy:
             if not rule:
                 msg = f"allow rule {raw!r} has no host. Use 'HOST' or 'HOST:PORT'."
                 raise ValueError(msg)
+
+            # "<broadcast>" is no name: CPython makes the address
+            # 255.255.255.255 of that host without a lookup, and a connection
+            # to it is checked as that address.  A rule that names the host
+            # the way the call does means the address too.
+            if rule == "<broadcast>":
+                rule = "255.255.255.255"
 
             # Try to parse as CIDR network or IP address
             try:
@@ -204,13 +215,16 @@ class AllowPolicy:
                 )
                 raise ValueError(msg)
 
+            # It's a hostname pattern
+            host_rule = _HostRule(pattern=rule, port=port)
+            parsed_rules.append(host_rule)
+
             # An address-shaped wildcard ("10.*", "192.0.2.*") is still an
             # fnmatch pattern over text: it also allows "10.attacker.example".
             if ("*" in shape or "?" in shape) and _ADDRESS_SHAPED_RE.fullmatch(shape):
-                _warn_address_shaped_wildcard(raw)
-
-            # It's a hostname pattern
-            parsed_rules.append(_HostRule(pattern=rule, port=port))
+                _warn_address_shaped_wildcard(raw, host_rule)
+            else:
+                _warn_if_never_matching(shape, raw, host_rule)
 
         # Split exact-match hostname rules from wildcard rules for O(1) lookup.
         exact_any_port: set[str] = set()
@@ -361,16 +375,26 @@ class AllowPolicy:
             "unknown" — none of these is certain.  Two wildcard patterns, or
                 a pattern and a range of addresses, cannot always be compared
                 from their text, and a guess would be reported to the user as
-                a fact.
+                a fact.  Nor can a hostname and an address: each layer allows
+                a connection by any name known for its address or by the
+                address itself, so one can go by the name and the other by the
+                address that name resolved to.
         """
         if isinstance(rule, _NetworkRule):
             version, net, mask, prefixlen, port = rule
             # A network rule of this policy that contains the scope rule's
-            # network, on that rule's port or on any port, covers it.
+            # network, on that rule's port or on any port, covers it.  An IPv4
+            # rule also contains the IPv4-mapped forms of its addresses.  No
+            # IPv6 rule covers an IPv4 one: it allows none of the addresses
+            # that are not written in the mapped form.
             for rule_version, rule_net, rule_mask, rule_port in self._network_rule_fields:
+                if rule_version != version:
+                    if version == 4:
+                        continue
+                    rule_net |= _IPV4_MAPPED_NET
+                    rule_mask |= _IPV4_MAPPED_MASK
                 if (
-                    rule_version == version
-                    and rule_mask <= mask
+                    rule_mask <= mask
                     and net & rule_mask == rule_net
                     and (rule_port is None or rule_port == port)
                 ):
@@ -384,7 +408,8 @@ class AllowPolicy:
                     _may_match_address_text(pattern) for pattern, _ in self._host_rule_fields
                 ):
                     return "unknown"
-                return self._check_cidr_overlap(rule.network, port)
+                overlap = self._check_cidr_overlap(rule.network, port)
+                return self._unless_reached_by(self._hostname_rule_ports(), overlap, port)
             # A single address is one destination, like an exact hostname.  A
             # wildcard over address text ("192.0.2.*"), the localhost allowance
             # or the IPv4 address inside an IPv4-mapped one can still allow it.
@@ -398,13 +423,63 @@ class AllowPolicy:
 
         # One destination, in the normalized form that matching compares.
         if port is not None:
-            return "full" if self.is_allowed(host, port, _normalized=True) else "none"
-        if self._has_any_port_rule(host, _normalized=True) or (
+            if self.is_allowed(host, port, _normalized=True):
+                return "full"
+        elif self._has_any_port_rule(host, _normalized=True) or (
             self._allow_localhost and _is_localhost(host)
         ):
             return "full"
         # Allowed without a port but by no any-port rule: on some ports only.
-        return "partial" if self.is_allowed(host, _normalized=True) else "none"
+        on_some_port = self.is_allowed(host, _normalized=True)
+        overlap = "partial" if port is None and on_some_port else "none"
+        if isinstance(rule, _NetworkRule):
+            if version == 4 and self.is_allowed(f"::ffff:{host}", port, _normalized=True):
+                # The rule allows the address in its IPv4-mapped form as well,
+                # and in that form an IPv6 rule of this policy allows it.
+                overlap = "partial"
+            return self._unless_reached_by(self._hostname_rule_ports(), overlap, port)
+        if on_some_port:
+            return self._unless_reached_by(self._address_rule_ports(), overlap, port)
+        # This policy refuses to look the name up, whatever the port, so no
+        # connection is ever known by it.
+        return overlap
+
+    def _hostname_rule_ports(self) -> set[int | None]:
+        """The ports of this policy's hostname rules; ``None`` stands for any port."""
+        ports: set[int | None] = {port for _, port in self._exact_hosts}
+        ports.update(port for _, port in self._host_rule_fields)
+        if self._exact_hosts_any_port:
+            ports.add(None)
+        return ports
+
+    def _address_rule_ports(self) -> set[int | None]:
+        """The ports on which this policy allows addresses; ``None`` stands for any port.
+
+        Network rules, and wildcards over address text ("192.0.2.*").  The
+        localhost allowance is left out: it is on by default, and counting it
+        would leave nothing to say about the ports of any hostname rule, for
+        the sake of names that resolve to a loopback address.
+        """
+        return {port for _, _, _, port in self._network_rule_fields} | {
+            port for pattern, port in self._host_rule_fields if _may_match_address_text(pattern)
+        }
+
+    @staticmethod
+    def _unless_reached_by(ports: set[int | None], overlap: str, port: int | None) -> str:
+        """Return ``overlap``, or "unknown" where rules of the other kind can change it.
+
+        ``ports`` are the ports of the rules by which this policy can allow the
+        scope rule's connections on another ground than the one ``overlap`` was
+        worked out from: by a hostname for an address rule, by the address for
+        a hostname rule.  "none" is certain only if no such rule shares a port
+        with the scope rule, "partial" only if none is open to all its ports.
+        "full" stands.
+        """
+        if overlap == "full" or not ports:
+            return overlap
+        if None in ports or port in ports or (overlap == "none" and port is None):
+            return "unknown"
+        return overlap
 
     def _check_wildcard_overlap(self, pattern: str, port: int | None) -> str:
         """Check how a wildcard scope rule overlaps with this policy.
@@ -419,7 +494,9 @@ class AllowPolicy:
                 way that cannot be told from the two patterns (see
                 ``_wildcard_relation``), or the pattern may match the text of
                 an address that a network rule or the localhost allowance
-                covers.  Short of "full", that leaves nothing certain.
+                covers, or a hostname that both match may lead to an address
+                that an address rule of this policy allows on the port.  Short
+                of "full", that leaves nothing certain.
         """
 
         def _ports_overlap(global_port: int | None) -> bool:
@@ -432,33 +509,49 @@ class AllowPolicy:
         # Set when a rule may overlap the scope rule in a way that is not
         # worked out here: nothing short of "full" is certain then.
         unsure = False
+        # A hostname that both rules match can be looked up, whatever the port
+        # of this policy's rule, and an address rule can allow where it leads.
+        # Set when that may hold for all hostnames of the scope rule, and when
+        # it holds for some, which leaves "partial" as it is.
+        all_looked_up = some_looked_up = False
 
         # Check global wildcard rules.  One that matches every hostname of the
         # scope rule is "full" on the scope rule's port or on any port, and
         # "partial" when only the scope rule is open to all ports.
         for rule_pattern, rule_port in self._host_rule_fields:
-            if not _ports_overlap(rule_port):
-                continue  # no port in common: no connection satisfies both
             relation = _wildcard_relation(pattern, rule_pattern)
-            if relation == "inside":
+            if relation == "apart":
+                continue
+            if not _ports_overlap(rule_port):
+                # No connection satisfies both rules, by the name at least.
+                if relation == "wider":
+                    some_looked_up = True
+                else:
+                    all_looked_up = True
+            elif relation == "inside":
                 if rule_port is None or rule_port == port:
                     return "full"
                 best = "partial"
+                all_looked_up = True
             elif relation == "wider":
                 best = "partial"
-            elif relation == "unknown":
+            else:
                 unsure = True
 
         # Check exact hostnames — a wildcard matching an exact host is always
         # "partial" at best because the wildcard covers more hosts
         for hostname in self._exact_hosts_any_port:
-            if fnmatch.fnmatchcase(hostname, pattern) and _ports_overlap(None):
+            if fnmatch.fnmatchcase(hostname, pattern):
                 best = "partial"
                 break
         for hostname, rule_port in self._exact_hosts:
-            if fnmatch.fnmatchcase(hostname, pattern) and _ports_overlap(rule_port):
-                best = "partial"
-                break
+            if fnmatch.fnmatchcase(hostname, pattern):
+                if _ports_overlap(rule_port):
+                    best = "partial"
+                    break
+                some_looked_up = True
+        if all_looked_up or (some_looked_up and best == "none"):
+            best = self._unless_reached_by(self._address_rule_ports(), best, port)
 
         # A pattern is matched against the text of an address as well, and
         # nothing above compares it with this policy's network rules or with
@@ -478,32 +571,47 @@ class AllowPolicy:
     ) -> str:
         """Check how a CIDR scope rule overlaps with this policy.
 
+        An IPv4 network counts with the IPv4-mapped forms of its addresses, on
+        either side, because ``_check_ip`` matches those against IPv4 rules.
+
         Returns:
             "none" — no network rule in this policy overlaps.
             "partial" — overlaps but the scope CIDR is broader.
-            "full" — an identical or narrower CIDR exists in this policy.
+            "full" — an identical or wider CIDR exists in this policy.
         """
         best = "none"
         version = network.version
         net = int(network.network_address)
         mask = int(network.netmask)
-        for rule in self._network_rules:
+        for rule_version, rule_net, rule_mask, rule_port in self._network_rule_fields:
+            scope_net, scope_mask = net, mask
+            if rule_version != version:
+                # An IPv4 and an IPv6 block meet in the IPv4-mapped addresses.
+                if version == 4:
+                    scope_net, scope_mask = net | _IPV4_MAPPED_NET, mask | _IPV4_MAPPED_MASK
+                else:
+                    rule_net, rule_mask = rule_net | _IPV4_MAPPED_NET, rule_mask | _IPV4_MAPPED_MASK
             # Two CIDR blocks of one family overlap exactly when they agree on
             # every bit of the shorter prefix — the bits both netmasks keep.
             # (Integers again: rebuilding rule.network for every rule on every
             # scope() would cost far more than this comparison.)
-            if rule.version != version or (net ^ rule.net) & mask & rule.mask:
+            if (scope_net ^ rule_net) & scope_mask & rule_mask:
                 continue
             # Networks overlap — check port compatibility
-            if port is not None and rule.port is not None and port != rule.port:
+            if port is not None and rule_port is not None and port != rule_port:
                 continue  # disjoint ports on this rule — try the next one
-            ports_match = port == rule.port
-            network_narrower = network.prefixlen >= rule.prefixlen
-            if network_narrower and ports_match:
+            # (An IPv6 rule covers no IPv4 network: see _check_rule_overlap.)
+            if scope_mask >= rule_mask and version >= rule_version and port == rule_port:
                 return "full"
             best = "partial"
         return best
 
+
+# The IPv4-mapped IPv6 addresses, ::ffff:0:0/96, as a network address and a
+# netmask: ORed with those of an IPv4 network, they give the network of the
+# mapped forms of its addresses.
+_IPV4_MAPPED_NET = 0xFFFF << 32
+_IPV4_MAPPED_MASK = ((1 << 96) - 1) << 32
 
 _FULLWIDTH_DOT_TABLE = str.maketrans(
     {
@@ -514,9 +622,36 @@ _FULLWIDTH_DOT_TABLE = str.maketrans(
 )
 
 
+def _strip_scope_id(host: str) -> str:
+    """Return an IPv6 address without its scope ID (``fe80::1%eth0`` -> ``fe80::1``).
+
+    Any other text comes back as it is, and is a hostname to the last
+    character.  The resolver is given the whole of it, and one that finds no
+    IPv6 address in front of the ``%`` can send all of it to a name server, as
+    musl does: ``localhost%:x.evil.test`` and ``127.0.0.1%x.evil.test`` lead
+    wherever the owner of ``evil.test`` says.  Text dropped here would be
+    judged as another destination than the one it reaches.
+
+    ``host`` has to be the text the resolver gets, before whitespace is
+    stripped from it: with a space in front it is no address to the resolver.
+    Neither is one with a scope ID that is not ASCII, which CPython's IDNA
+    encoding rewrites from the start of the label (``xn--::1%-...``).
+    """
+    if host.isascii():
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError:
+            return host
+        return host.partition("%")[0]
+    return host
+
+
 def _normalize_host(host: str) -> str:
     """Normalize a hostname or IP for consistent matching."""
-    h = host.lower().strip()
+    h = host.lower()
+    # Whitespace around a host with a "%" stays, and no rule allows a host with
+    # whitespace: without it, " ::1%x" would read as an address.
+    h = _strip_scope_id(h) if "%" in h else h.strip()
     # Fast path: skip Unicode normalization for pure-ASCII hostnames
     # (the vast majority in practice). isascii() is O(1) in CPython.
     if not h.isascii():
@@ -531,13 +666,6 @@ def _normalize_host(host: str) -> str:
         # Re-strip: the dot can hide whitespace the initial strip() could not
         # reach ("host\r." -> "host\r").
         h = h[:-1].rstrip()
-    # Strip IPv6 scope ID (e.g. "fe80::1%eth0" -> "fe80::1")
-    # Only strip when host contains ":" (IPv6 indicator) to avoid
-    # truncating non-IPv6 hostnames that happen to contain "%".
-    if "%" in h and ":" in h:
-        # Re-strip: splitting on the scope-ID separator can leave trailing
-        # whitespace that the initial strip() (run before the split) missed.
-        h = h.split("%")[0].strip()
     return h
 
 
@@ -686,20 +814,62 @@ _CHAR_SET_RE = re.compile(r"\[!?\]?[^\]]*\]")
 # digits, dots and wildcards — it reads like an IP address range.
 _ADDRESS_SHAPED_RE = re.compile(r"[.*?]*[0-9][0-9.*?]*")
 
-# Address-shaped wildcard rules already warned about.  ``scope()`` builds an
-# ``AllowPolicy`` on every use, so each distinct rule is reported once per
-# process; the cap bounds the set when rule strings are generated dynamically.
-_ADDRESS_WILDCARD_WARNED: set[str] = set()
-_ADDRESS_WILDCARD_WARNED_MAX = 256
+# Rules already warned about (address-shaped wildcards, rules that match
+# nothing).  ``scope()`` builds an ``AllowPolicy`` on every use, so each
+# distinct rule is reported once per process; the cap bounds the set when rule
+# strings are generated dynamically.  Rules and not the text they were written
+# as: a child gets the rules of its parent in another spelling.
+_WARNED_RULES: set[_HostRule] = set()
+_WARNED_RULES_MAX = 256
+
+# Set while the startup bootstrap (``_autoactivate``) rebuilds a policy or a
+# scope that this interpreter inherits.  Whoever wrote its rules has been
+# warned about them where they were written: they are noted here as if they
+# had been reported, so that the application's own call with the same rules
+# says nothing either.
+_inheriting: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "tethered_inheriting", default=False
+)
 
 
-def _warn_address_shaped_wildcard(raw: str) -> None:
-    """Warn, once per rule string, that an address-shaped wildcard is not a range."""
-    if raw in _ADDRESS_WILDCARD_WARNED:
+def _first_warning_about(rule: _HostRule) -> bool:
+    """Return True once per rule, and note that it has been warned about."""
+    if rule in _WARNED_RULES or len(_WARNED_RULES) >= _WARNED_RULES_MAX:
+        return False
+    _WARNED_RULES.add(rule)
+    return not _inheriting.get()
+
+
+def _warn_if_never_matching(shape: str, raw: str, rule: _HostRule) -> None:
+    """Warn, once per rule, about a hostname rule with text no hostname has.
+
+    ``shape`` is the rule's host with every character set replaced by "?",
+    ``raw`` the text the user wrote.  The rule is kept, not rejected: it
+    allows nothing, and a deployment that has one keeps starting.
+    """
+    if "/" in shape:
+        culprit = "'/'"
+    elif "@" in shape:
+        culprit = "'@'"
+    elif _has_invalid_hostname_chars(shape):
+        culprit = "whitespace or an invisible character"
+    else:
         return
-    if len(_ADDRESS_WILDCARD_WARNED) >= _ADDRESS_WILDCARD_WARNED_MAX:
+    if _first_warning_about(rule):
+        logger.warning(
+            "tethered: allow rule %r matches nothing: no host name contains %s. Write "
+            "each host as a rule of its own, as HOST or HOST:PORT, without the path or "
+            "the user name of a URL (e.g. 'api.example.com:443'), and an address range "
+            "with a valid prefix length (e.g. '10.0.0.0/8').",
+            raw,
+            culprit,
+        )
+
+
+def _warn_address_shaped_wildcard(raw: str, rule: _HostRule) -> None:
+    """Warn, once per rule, that an address-shaped wildcard is not a range."""
+    if not _first_warning_about(rule):
         return
-    _ADDRESS_WILDCARD_WARNED.add(raw)
     logger.warning(
         "tethered: allow rule %r looks like an IP address range but is a wildcard "
         "pattern matched as text — it also allows every hostname that fits the "
@@ -733,6 +903,7 @@ def _parse_bracketed_ip(
     # What follows the bracket is "", "/PREFIX", ":PORT" or "/PREFIX:PORT".
     remainder = rule[bracket_end + 1 :]
     prefix, colon, port_str = remainder.partition(":")
+    prefix = prefix.rstrip()  # "[ADDR] :PORT" is "[ADDR]:PORT"
     if prefix and not prefix.startswith("/"):
         msg = (
             f"allow rule {raw!r} has unexpected text {remainder!r} after ']'. "

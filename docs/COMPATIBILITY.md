@@ -286,7 +286,7 @@ Measured with Flask 3.1.3 (Werkzeug 3.1.9) and Django 6.1.2 (5.2.18 on Python 3.
 
 - `ctypes.util.find_library()` finds a library in the linker cache without a word, under every setting and under a lock: the `/sbin/ldconfig -p` it runs on Linux is not an external launch (suite `clients`). trio, which makes that call when it is imported, imports under `"block"` (suite `hypercorn`); asyncssh and psycopg 3 in its Python implementation, which make it too, are usable under a lock (suite `clients`). For a library that is not in the cache, `find_library()` goes on to `gcc` or `cc` and `ld`, found on `PATH`, and where a compiler is installed it raises `SubprocessBlocked` (`tests/test_subprocess.py`, `TestFindLibraryUnderBlock`, on Linux).
 - `celery worker` starts, although its banner calls `platform.platform()`, which runs `uname -p` the first time it is asked: `activate()` asks it before the policy is in place, and the answer is kept (suite `celery`).
-- `platform.architecture()` outside Windows (`file -b`) and `platform.win32_ver()` on Windows with Python 3.11 run their program at every call and raise `SubprocessBlocked` each time (measured once).
+- `platform.architecture()` outside Windows (`file -b`) and `platform.win32_ver()` on Windows with Python 3.11 run their program at every call and raise `SubprocessBlocked` each time (measured once). From Python 3.12 `win32_ver()` asks WMI and does so only where WMI does not answer.
 
 Under the default `"warn"` these launches are logged as external launches and carried out, under a locked policy as well. Why, and the other programs the standard library runs: [what "block" also refuses](SUBPROCESS.md#what-block-also-refuses).
 

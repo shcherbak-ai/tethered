@@ -80,8 +80,8 @@ jobs:
           key: ${{ steps.cppcheck-image.outputs.cache-primary-key }}
 
       # Every checker runs from here in the version the repository pins: the
-      # Python tools from uv.lock, the hook repositories by commit, and
-      # cppcheck from the image scripts/cppcheck.sh builds.  The advisories
+      # Python tools from uv.lock, markdownlint-cli2 from package-lock.json,
+      # and cppcheck from the image scripts/cppcheck.sh builds.  The advisories
       # hook is skipped: it asks osv.dev, so its result depends on the day
       # and not on the commit.
       - name: Run pre-commit checks (includes ty and cppcheck)

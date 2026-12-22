@@ -275,6 +275,7 @@ What makes a good test here:
 - It asserts on every worker when there are several (`each_worker`), and on workers that were started later.
 - A limit that is documented (an external tool is not restricted under `warn`) is asserted as what it is, with the counter that moves; it then also serves as the proof that the counter can move. The docstring of such a test starts with `Limit:`, so that the limits a suite pins can be listed.
 - It does not sleep. `wait_log`, `each_worker` and `start_server` wait for a condition.
+- A server program of the suite's own that forks workers while it runs does not hand them a `SIGTERM` handler written in Python. CPython loses a signal for such a handler in a child that is still inside `os.fork()`, and whoever sent the one `SIGTERM` and waits for the child waits for ever: the stop check then fails now and then, on a loaded machine more often. `end_on_sigterm()` in `suites/stdlib_pools/pool_server.py` blocks the signal over the fork and gives it its default action in the child. A pool's `initializer` that does the same comes too late.
 
 ## Pins
 

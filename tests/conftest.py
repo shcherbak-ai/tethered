@@ -177,8 +177,8 @@ def _cleanup():
     """Reset tethered state after each test.
 
     Ensures the C guardian is deactivated, the global config is cleared,
-    the IP-to-hostname map is emptied, the scope stack and the active-scope
-    count are reset, the propagation env var is removed, and the native-env
+    the IP-to-hostname map is emptied, the scope stack and the active
+    scopes are reset, the propagation env var is removed, and the native-env
     dirty flag is cleared.
     """
     _quiet_once_per_process_messages()
@@ -190,7 +190,7 @@ def _cleanup():
         _ip_to_hostname.clear()
         _core._allowed_hostnames.clear()
     _scopes.set(())
-    _core._active_scope_count = 0
+    _core._active_scopes.clear()
     os.environ.pop(_CHILD_POLICY_ENV, None)
     _core._env_dirty = False
     _quiet_once_per_process_messages()

@@ -30,10 +30,12 @@ class build_py_with_pth(build_py):
 
     def run(self) -> None:
         super().run()
-        src = os.path.join("src", "tethered.pth")
-        if os.path.exists(src):
-            os.makedirs(self.build_lib, exist_ok=True)
-            shutil.copy(src, os.path.join(self.build_lib, "tethered.pth"))
+        # A missing file fails the build here: a wheel without it installs and
+        # imports like any other, and no child process inherits a policy.
+        os.makedirs(self.build_lib, exist_ok=True)
+        shutil.copy(
+            os.path.join("src", "tethered.pth"), os.path.join(self.build_lib, "tethered.pth")
+        )
 
 
 setup(

@@ -473,6 +473,64 @@ class TestLockedPolicy:
             assert result[name]["message"] == f"Blocked by tethered: {host} {NO_NETWORK}"
         assert not _connection_arrived(listener)
 
+    def test_a_write_on_a_connected_socket_is_not_a_connection(self, outsider, locked):
+        """The event of a ``sendmsg()`` without an address names no destination."""
+        result = outsider.run(
+            """
+            attempt("no address", sys.audit, "socket.sendmsg", None, None)
+            attempt("an address", sys.audit, "socket.sendmsg", None, ("203.0.113.9", 443))
+            # None is an address to no other call, and no arguments say nothing.
+            attempt("connect", sys.audit, "socket.connect", None, None)
+            attempt("sendto", sys.audit, "socket.sendto", None, None)
+            attempt("no arguments", sys.audit, "socket.sendmsg")
+            attempt("one argument", sys.audit, "socket.sendmsg", None)
+            """
+        )
+        assert result.pop("no address") == "ok"
+        assert result["an address"]["host"] == "203.0.113.9"
+        for refusal in result.values():
+            _assert_refused(refusal, EGRESS_BLOCKED, NO_NETWORK)
+
+    @pytest.mark.skipif(not hasattr(socket.socket, "sendmsg"), reason="no sendmsg() here")
+    def test_a_connection_it_has_open_stays_usable(self, subinterpreter, listener):
+        """Opened before the lock; asyncio writes on it with ``sendmsg()`` from Python 3.12."""
+        outsider = subinterpreter()
+        connected = outsider.run(
+            CONNECT,
+            """
+            import asyncio, tethered
+            connection = socket.create_connection(("127.0.0.1", port), 10)
+            """,
+            port=listener.getsockname()[1],
+        )
+        assert connected == {"connect": "ok"}
+        listener.setblocking(True)
+        listener.settimeout(10)
+        listener.accept()[0].close()  # CONNECT's own
+        server_end, _ = listener.accept()
+        _lock()
+        result = outsider.run(
+            """
+            attempt("send", connection.send, b"send ")
+            attempt("sendmsg", connection.sendmsg, [b"send", b"msg "])
+
+            async def write():
+                _, writer = await asyncio.open_connection(sock=connection)
+                writer.writelines([b"write", b"lines"])
+                writer.close()
+                await writer.wait_closed()
+
+            attempt("asyncio", asyncio.run, write())
+            attempt("a new one", socket.create_connection, ("127.0.0.1", port), 10)
+            """
+        )
+        _assert_refused(result.pop("a new one"), EGRESS_BLOCKED, NO_NETWORK)
+        assert result == dict.fromkeys(("send", "sendmsg", "asyncio"), "ok")
+        with server_end:
+            server_end.settimeout(10)
+            received = b"".join(iter(lambda: server_end.recv(100), b""))
+        assert received == b"send sendmsg writelines"
+
     def test_it_gets_no_process_launches(self, outsider, locked, tmp_path):
         marker = tmp_path / "launched.txt"
         result = outsider.run(
@@ -503,11 +561,12 @@ class TestLockedPolicy:
             attempt("putenv", os.putenv, name, "{}")
             attempt("unsetenv", os.unsetenv, name)
 
-            def other_variable():
-                os.environ["TETHERED_TEST_OTHER_VARIABLE"] = "1"
-                del os.environ["TETHERED_TEST_OTHER_VARIABLE"]
+            def other_variables():
+                for other in ("TETHERED_TEST_OTHER_VARIABLE", "TETHERED_TEST_GR\\u00d6SSE"):
+                    os.environ[other] = "1"
+                    del os.environ[other]
 
-            attempt("other variable", other_variable)
+            attempt("other variables", other_variables)
             """
         )
         # os.environ is the copy this interpreter made when it started, before
@@ -523,7 +582,7 @@ class TestLockedPolicy:
         for name, event in events.items():
             _assert_refused(result[name], SUBPROCESS_BLOCKED, NO_VARIABLE_CHANGES)
             assert result[name]["event"] == event
-        assert result["other variable"] == "ok"
+        assert result["other variables"] == "ok"
 
         # The native variable is what a child process gets: still the locked payload.
         published = _core._config._serialized_payload
@@ -748,7 +807,18 @@ class TestLockedPolicy:
                 "putenv other": ("os.putenv", "PATH", "x"),
                 "putenv longer name": ("os.putenv", "_TETHERED_CHILD_POLICY_X", "x"),
                 "unsetenv other": ("os.unsetenv", "HOME"),
+                # A character outside ASCII makes no name ours: str is what
+                # Windows passes, bytes what POSIX does.
+                "putenv non-ASCII name": ("os.putenv", "GR\\u00d6SSE", "x"),
+                "putenv bytes other": ("os.putenv", b"PATH", b"x"),
+                "putenv bytes longer name": ("os.putenv", b"_TETHERED_CHILD_POLICY_X", b"x"),
+                "putenv non-ASCII bytes": ("os.putenv", "GR\\u00d6SSE".encode(), b"x"),
+                "unsetenv non-ASCII bytes, same length": (
+                    "os.unsetenv", b"_TETHERED_CHILD_POLIC\\xff"),
             }
+            # Two spellings of one name on Windows, two names on POSIX.
+            other_case = ("os.putenv", b"_tethered_child_policy", b"x")
+            (refused if os.name == "nt" else passed)["putenv bytes other case"] = other_case
             for name, (event, *args) in {**refused, **passed}.items():
                 attempt(name, sys.audit, event, *args)
             out["names"] = [sorted(refused), sorted(passed)]
@@ -1000,6 +1070,22 @@ class TestJoinedInterpreter:
         assert result["environment"] == published
         assert os.environ[_CHILD_POLICY_ENV] == published
         assert TAMPER_ALERT not in capfd.readouterr().err
+
+    def test_it_does_not_repeat_the_warnings_about_a_rule(self, subinterpreter, capfd):
+        """The interpreter that locked the policy has given them."""
+        _lock(allow=["10.*:443", "allowed.test"])
+        capfd.readouterr()
+        result = subinterpreter().run(
+            STATE,
+            """
+            import tethered
+            tethered.scope(allow=["11.*:443"])
+            """,
+        )
+        assert result["state"]["locked"] is True
+        warned = [line for line in capfd.readouterr().err.splitlines() if "allow rule" in line]
+        assert len(warned) == 1
+        assert "'11.*:443'" in warned[0]
 
     @pytest.mark.parametrize("shared_gil", GIL_KINDS)
     def test_it_cannot_switch_tethered_off(self, shared_gil, ports, subinterpreter, capfd):
@@ -1363,6 +1449,15 @@ class TestJoinedInterpreter:
                 del os.environ["TETHERED_TEST_OTHER_VARIABLE"]
 
             attempt("other variable", other_variable)
+
+            def non_ascii_variable():
+                os.environ["TETHERED_TEST_GR\\u00d6SSE"] = "1"
+                del os.environ["TETHERED_TEST_GR\\u00d6SSE"]
+
+            attempt("non-ASCII variable", non_ascii_variable)
+            # POSIX passes the name as bytes, whatever is in it.
+            attempt("bytes", sys.audit, "os.putenv", name.encode(), b"{}")
+            attempt("non-ASCII bytes", sys.audit, "os.putenv", "GR\\u00d6SSE".encode(), b"1")
             # A name with a non-ASCII character in it is not ours for that
             # alone: not at another length, and not where a letter differs.
             attempt("non-ASCII name", sys.audit, "os.putenv", "TETHERED_\\u00dcBER", "1")
@@ -1378,12 +1473,15 @@ class TestJoinedInterpreter:
             "unsetenv": "os.unsetenv",
             "another case": "os.putenv",
             "folded onto it": "os.unsetenv",
+            "bytes": "os.putenv",
         }
         for name, event in events.items():
             _assert_refused(result[name], SUBPROCESS_BLOCKED, NO_VARIABLE_CHANGES)
             assert result[name]["event"] == event
         assert result["cache"] == published
         assert result["other variable"] == "ok"
+        assert result["non-ASCII variable"] == "ok"
+        assert result["non-ASCII bytes"] == "ok"
         assert result["non-ASCII name"] == "ok"
         assert result["lengths"] == [22, 22]
         assert result["non-ASCII name, same length"] == "ok"
@@ -1400,7 +1498,7 @@ class TestJoinedInterpreter:
         result = subinterpreter().run(
             """
             import tethered._core as core
-            out["scopes"] = core._active_scope_count
+            out["scopes"] = len(core._active_scopes)
             out["locked"] = core._config.locked
             out["payload"] = core._config._serialized_payload
             """
@@ -1716,10 +1814,10 @@ class TestLockedLogOnlyPolicy:
     def test_names_are_mapped_to_addresses_in_an_interpreter_that_joined(
         self, shared_gil, listener, subinterpreter, capfd
     ):
-        """Its own hook resolves inside the guardian's window, with its own resolver.
+        """Its own hook resolves through the guardian, with its own resolver.
 
-        Like the owner's — and like the owner, nothing but tethered's two
-        resolving functions may call ``resolve()`` there.
+        Like the owner's — and like the owner, nothing but tethered's one
+        resolving function may call ``resolve()`` there.
         """
         _lock(allow=["localhost"], allow_localhost=False, log_only=True)
         port = listener.getsockname()[1]

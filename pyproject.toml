@@ -85,6 +85,7 @@ tethered = ["py.typed", "*.pyi"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 markers = ["requires_network: test needs external DNS resolution (dns.google)"]
 
 [tool.ruff]
@@ -120,9 +121,9 @@ required-imports = ["from __future__ import annotations"]
 name = "cz_conventional_commits"
 version = "1.1.1"
 version_files = [
-    "src/tethered/__init__.py:__version__",
-    "pyproject.toml:version",
-    "CITATION.cff:version",
+    "src/tethered/__init__.py:^__version__",
+    "pyproject.toml:^version = ",
+    "CITATION.cff:^version:",
     "zensical.toml:^copyright",
 ]
 tag_format = "v$version"

@@ -507,7 +507,7 @@ class PaymentService:
 
 ### `scope()` in generators and under asyncio
 
-`@tethered.scope` cannot decorate a generator or async generator function; it raises `TypeError`. Inside a generator, wrap each I/O call in its own `with tethered.scope(...)` block and do not `yield` inside one. A scope that is open across a `yield` stays active in the consumer's context until the generator resumes, so the consumer's code would run under the restriction.
+`@tethered.scope` cannot decorate a generator or async generator function; it raises `TypeError`. Inside a generator, wrap each I/O call in its own `with tethered.scope(...)` block and do not `yield` inside one. A scope that is open across a `yield` stays active in the consumer's context until the generator resumes, so the consumer's code would run under the restriction. An `async def` is covered to its end, also where another decorator stands between it and the scope; a `Task`, a `Future` or a generator that a decorated function returns is not ([the API reference](API.md#tetheredscope)).
 
 ```python
 def iter_pages(client):
@@ -643,4 +643,4 @@ def egress_policy():
 
 `locked=True` keeps a test from switching the policy off. With `allow=[]` the same fixture keeps the test suite off the network altogether, loopback aside.
 
-With `external_subprocess_policy="block"` as well, a library that runs a program while it is imported, or the first time it is used, fails the first test to get there, and often on some platforms only. Import it, or make that first call, in the fixture before `activate()`, where the library keeps what the program answered. The standard library's own such launches need nothing: `activate()` asks `platform.platform()` itself, so the `uname -p` it runs is not refused, and the `ldconfig -p` of `ctypes.util.find_library()` is not an external launch ([what "block" also refuses](SUBPROCESS.md#what-block-also-refuses)).
+With `external_subprocess_policy="block"` as well, a library that runs a program while it is imported, or the first time it is used, fails the first test to get there, and often on some platforms only. Import it, or make that first call, in the fixture before `activate()`, where the library keeps what the program answered. The standard library's own such launches need nothing: `activate()` asks `platform.platform()` itself, so the program it runs (`uname -p`, on Windows `cmd.exe /c ver`) is not refused, and the `ldconfig -p` of `ctypes.util.find_library()` is not an external launch ([what "block" also refuses](SUBPROCESS.md#what-block-also-refuses)).

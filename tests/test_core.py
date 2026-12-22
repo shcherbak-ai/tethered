@@ -6,14 +6,27 @@ import asyncio
 import asyncio.proactor_events
 import contextlib
 import contextvars
+import ctypes
+import enum
 import functools
+import gc
 import importlib
+import inspect
+import itertools
+import json
 import logging
+import logging.handlers
 import os
+import platform
+import queue
+import signal
 import socket
+import subprocess
 import sys
 import threading
 import types
+import warnings
+from typing import TYPE_CHECKING, ClassVar
 
 import pytest
 
@@ -31,7 +44,6 @@ from tethered._core import (
     _handle_dns_lookup,
     _handle_getaddrinfo,
     _hint_from_stack,
-    _in_hook,
     _ip_map_lock,
     _ip_to_hostname,
     _is_ip,
@@ -39,6 +51,9 @@ from tethered._core import (
     _scopes,
 )
 from tethered._policy import AllowPolicy
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 def _raise_runtime(self, host, port=None):
@@ -1390,6 +1405,348 @@ class TestAddressShapes:
         assert _core._host_text(123) is None
 
 
+class TestPercentSignInAHost:
+    """Text after a ``%`` is a scope ID only behind an IPv6 address.
+
+    Anywhere else it belongs to the host.  The resolver is given all of it, and
+    on musl (Alpine Linux) all of it is sent to the name server, so that
+    ``localhost%:x.evil.test`` is answered by whoever serves ``evil.test``.
+    tethered used to judge what stands in front of the ``%``.
+    """
+
+    # What each host was taken for: an allowed name, localhost, an address that
+    # needs no lookup, an allowed address.
+    _HOSTS = (
+        "api.example.com%:x.invalid",
+        "localhost%:x.invalid",
+        "192.0.2.4%:x.invalid",
+        "198.51.100.4%:x.invalid",
+        "127.0.0.1%x.invalid",
+        "::1 %x.invalid",
+        " ::1%x.invalid",
+        "::1%\u00e9.invalid",
+    )
+    _ALLOW = ("api.example.com", "198.51.100.0/24", "::1")
+
+    @contextlib.contextmanager
+    def _layer(self, mode):
+        """The rules above, localhost allowed, as a policy or as a scope on its own."""
+        if mode == "scope":
+            with tethered.scope(allow=list(self._ALLOW), label="names"):
+                yield
+        else:
+            tethered.activate(allow=list(self._ALLOW), fail_closed=True)
+            yield
+
+    @pytest.mark.parametrize("mode", ["global", "scope"])
+    @pytest.mark.parametrize("host", _HOSTS)
+    @pytest.mark.parametrize(
+        ("event", "rest"),
+        [
+            ("socket.getaddrinfo", (443, 0, 0, 0)),
+            ("socket.gethostbyname", ()),
+            ("socket.gethostbyaddr", ()),
+        ],
+    )
+    def test_lookup_is_refused(self, no_dns, mode, host, event, rest):
+        with self._layer(mode), pytest.raises(tethered.EgressBlocked) as exc_info:
+            _audit_hook(event, (host, *rest))
+        assert exc_info.value.scope_label == ("names" if mode == "scope" else None)
+        assert exc_info.value.host == host  # the whole of it
+        assert no_dns == []
+        assert not _core._allowed_hostnames
+
+    @pytest.mark.parametrize("mode", ["global", "scope"])
+    @pytest.mark.parametrize("host", _HOSTS)
+    @pytest.mark.parametrize("event", ["socket.connect", "socket.sendto", "socket.sendmsg"])
+    def test_connection_is_refused(self, no_dns, mode, host, event):
+        """CPython has resolved the name by then; tethered sees the text of the address."""
+        with self._layer(mode), pytest.raises(tethered.EgressBlocked) as exc_info:
+            _audit_hook(event, (None, (host, 443)))
+        assert exc_info.value.scope_label == ("names" if mode == "scope" else None)
+        assert exc_info.value.port == 443
+        assert no_dns == []
+
+    @pytest.mark.parametrize("mode", _DENY_MODES)
+    def test_real_lookups_are_refused(self, mode):
+        with _restricted(mode, ["localhost"], label="deny-all"):
+            for call in (
+                lambda: socket.getaddrinfo("localhost%:x.invalid", 80),
+                lambda: socket.getaddrinfo(b"localhost%:x.invalid", 80),
+                lambda: socket.create_connection(("localhost%:x.invalid", 80), timeout=5),
+                lambda: socket.gethostbyname("192.0.2.4%:x.invalid"),
+                lambda: socket.gethostbyname_ex("192.0.2.4%:x.invalid"),
+            ):
+                with pytest.raises(tethered.EgressBlocked) as exc_info:
+                    call()
+                assert exc_info.value.scope_label == ("deny-all" if mode == "scope" else None)
+
+    def test_address_of_an_allowed_name_followed_by_text_is_not_that_address(self, fake_dns):
+        fake_dns.table["api.example.com"] = ["203.0.113.7", "2001:db8::7"]
+        tethered.activate(allow=["api.example.com"], allow_localhost=False)
+        _audit_hook("socket.getaddrinfo", ("api.example.com", 443, 0, 0, 0))
+        _audit_hook("socket.connect", (None, ("203.0.113.7", 443)))
+        _audit_hook("socket.connect", (None, ("2001:db8::7%2", 443, 0, 2)))
+        for host in ("203.0.113.7%x.invalid", "203.0.113.7%2", " 2001:db8::7%x", "2001:db8::7 %2"):
+            with pytest.raises(tethered.EgressBlocked) as exc_info:
+                _audit_hook("socket.connect", (None, (host, 443)))
+            assert exc_info.value.host == host
+            assert exc_info.value.resolved_from is None
+
+    def test_name_of_the_machine_followed_by_text_is_not_that_name(self, no_dns):
+        tethered.activate(allow=[], allow_localhost=False)
+        local = _core._config._local_hostname
+        assert local
+        for event, rest in (("socket.getaddrinfo", (80, 0, 0, 0)), ("socket.gethostbyname", ())):
+            _audit_hook(event, (local, *rest))
+            with pytest.raises(tethered.EgressBlocked):
+                _audit_hook(event, (f"{local}%:x.invalid", *rest))
+        assert no_dns == []
+
+    def test_scoped_address_needs_no_lookup(self, no_dns):
+        """As before: an address is not checked at the lookup, but at the connection."""
+        tethered.activate(allow=[], allow_localhost=False)
+        _audit_hook("socket.getaddrinfo", ("fe80::1%eth0", 80, 0, 0, 0))
+        _audit_hook("socket.getaddrinfo", ("FE80::1%12", 80, 0, 0, 0))
+        _audit_hook("socket.gethostbyname", ("fe80::1%eth0",))
+        assert no_dns == []
+        with pytest.raises(tethered.EgressBlocked):
+            _audit_hook("socket.connect", (None, ("fe80::1%eth0", 80, 0, 2)))
+
+    def test_a_rule_for_the_whole_text_allows_the_lookup(self, fake_dns):
+        fake_dns.table["127.0.0.1%x.example.com"] = ["203.0.113.7"]
+        tethered.activate(allow=["*.example.com:443"], allow_localhost=False)
+        _audit_hook("socket.getaddrinfo", ("127.0.0.1%x.example.com", 443, 0, 0, 0))
+        _audit_hook("socket.connect", (None, ("203.0.113.7", 443)))
+        with pytest.raises(tethered.EgressBlocked):
+            _audit_hook("socket.connect", (None, ("127.0.0.1", 443)))
+
+
+class TestSpecialHosts:
+    """``""`` and ``"<broadcast>"`` are judged as the addresses CPython makes of them."""
+
+    _INET = types.SimpleNamespace(family=socket.AF_INET)
+    _INET6 = types.SimpleNamespace(family=socket.AF_INET6)
+    _PACKET = types.SimpleNamespace(family=getattr(socket, "AF_PACKET", 17))
+
+    @pytest.mark.parametrize("event", ["socket.connect", "socket.sendto", "socket.sendmsg"])
+    @pytest.mark.parametrize(
+        ("sock", "host", "address"),
+        [
+            (_INET, "", "0.0.0.0"),
+            (_INET, b"", "0.0.0.0"),
+            (_INET, bytearray(), "0.0.0.0"),
+            (_INET6, "", "::"),
+            (_INET, "<broadcast>", "255.255.255.255"),
+            (_INET, b"<broadcast>", "255.255.255.255"),
+        ],
+    )
+    def test_follows_the_rules_for_the_address(self, event, sock, host, address):
+        tethered.activate(allow=[f"[{address}]:9"], allow_localhost=False)
+        _audit_hook(event, (sock, (address, 9)))
+        _audit_hook(event, (sock, (host, 9)))
+        with pytest.raises(tethered.EgressBlocked) as exc_info:
+            _audit_hook(event, (sock, (host, 10)))
+        assert (exc_info.value.host, exc_info.value.port) == (address, 10)
+
+    @pytest.mark.parametrize("sock", [_INET, _INET6], ids=["inet", "inet6"])
+    def test_empty_host_follows_the_localhost_setting(self, sock):
+        tethered.activate(allow=[])
+        _audit_hook("socket.connect", (sock, ("", 9)))
+        with (
+            tethered.scope(allow=[], allow_localhost=False, label="deny-all"),
+            pytest.raises(tethered.EgressBlocked) as exc_info,
+        ):
+            _audit_hook("socket.connect", (sock, ("", 9)))
+        assert exc_info.value.scope_label == "deny-all"
+
+    def test_broadcast_is_not_localhost(self):
+        tethered.activate(allow=["*.example.com"])
+        with pytest.raises(tethered.EgressBlocked):
+            _audit_hook("socket.sendto", (self._INET, ("<broadcast>", 9)))
+
+    @pytest.mark.parametrize("rule", ["<broadcast>:9", "<broadcast>", "<Broadcast> :9"])
+    @pytest.mark.parametrize("mode", ["global", "scope"])
+    def test_a_rule_that_names_the_host_means_the_address(self, rule, mode, no_dns):
+        """Up to 1.1.1 the host was matched as text, and such a rule is how it was allowed."""
+        with _restricted(mode, [rule]):
+            for event in ("socket.connect", "socket.sendto", "socket.sendmsg"):
+                _audit_hook(event, (self._INET, ("<broadcast>", 9)))
+                _audit_hook(event, (self._INET, ("255.255.255.255", 9)))
+            _audit_hook("socket.gethostbyname", ("<broadcast>",))
+            with pytest.raises(tethered.EgressBlocked) as exc_info:
+                _audit_hook("socket.sendto", (self._INET, ("255.255.255.254", 9)))
+            assert exc_info.value.host == "255.255.255.254"
+        assert no_dns == []
+
+    def test_only_those_two(self):
+        """CPython compares them as they are; anything else goes to the resolver."""
+        tethered.activate(allow=["255.255.255.255"])
+        for host in (" ", "\t", "<BROADCAST>", " <broadcast>", "<broadcast>."):
+            with pytest.raises(tethered.EgressBlocked) as exc_info:
+                _audit_hook("socket.connect", (self._INET, (host, 9)))
+            assert exc_info.value.host == host
+
+    def test_text_of_another_family_is_left_alone(self):
+        """An AF_PACKET address without an interface name is no 0.0.0.0."""
+        tethered.activate(allow=["255.255.255.255"])
+        for host in ("", "<broadcast>"):
+            with pytest.raises(tethered.EgressBlocked) as exc_info:
+                _audit_hook("socket.sendto", (self._PACKET, (host, 0x0800)))
+            assert exc_info.value.host == host
+
+    def test_real_sockets(self, tcp_listener):
+        tethered.activate(allow=[])
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as client:
+            client.settimeout(5)
+            # Whether this connects is up to the system (Windows refuses an
+            # address of 0.0.0.0); it used to raise EgressBlocked.
+            client.connect_ex(("", tcp_listener))
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+            with pytest.raises(tethered.EgressBlocked) as exc_info:
+                client.sendto(b"x", ("<broadcast>", 9))
+            assert exc_info.value.host == "255.255.255.255"
+
+    @pytest.mark.parametrize("mode", ["global", "scope"])
+    @pytest.mark.parametrize("host", ["<broadcast>", b"<broadcast>", bytearray(b"<broadcast>")])
+    @pytest.mark.parametrize("event", ["socket.gethostbyname", "socket.gethostbyaddr"])
+    def test_broadcast_is_an_address_to_these_lookups(self, event, host, mode, no_dns):
+        """It was judged as a name there, which a rule for the address does not allow."""
+        with _restricted(mode, ["255.255.255.255:9"]):
+            _audit_hook(event, (host,))
+            _audit_hook("socket.sendto", (self._INET, ("<broadcast>", 9)))
+        assert not _core._allowed_hostnames  # an address is no name to look up later
+        with _restricted(mode, ["192.0.2.0/24"]), pytest.raises(tethered.EgressBlocked) as exc_info:
+            _audit_hook(event, (host,))
+        assert (exc_info.value.host, exc_info.value.port) == ("255.255.255.255", None)
+        assert no_dns == []
+
+    def test_an_address_in_digits_is_still_not_checked_at_gethostbyname(self):
+        """No resolver is asked about digits; ``gethostbyname_ex("<broadcast>")`` does ask one."""
+        tethered.activate(allow=["192.0.2.0/24"])
+        _audit_hook("socket.gethostbyname", ("255.255.255.255",))
+
+    @pytest.mark.parametrize("host", ["<broadcast>", b"<broadcast>"])
+    def test_broadcast_is_a_name_to_getaddrinfo(self, host):
+        """Python hands it to the resolver as it is, and that may ask a name server for it."""
+        tethered.activate(allow=["255.255.255.255"])
+        with pytest.raises(tethered.EgressBlocked) as exc_info:
+            _audit_hook("socket.getaddrinfo", (host, 9, 0, 0, 0))
+        assert exc_info.value.host == "<broadcast>"
+
+    @pytest.mark.parametrize("event", ["socket.gethostbyname", "socket.gethostbyaddr"])
+    @pytest.mark.parametrize("host", ["<BROADCAST>", " <broadcast>", "<broadcast>."])
+    def test_only_that_spelling_at_a_lookup(self, event, host):
+        tethered.activate(allow=["255.255.255.255"])
+        with pytest.raises(tethered.EgressBlocked) as exc_info:
+            _audit_hook(event, (host,))
+        assert exc_info.value.host != "255.255.255.255"
+
+    @pytest.mark.parametrize(
+        ("event", "args"),
+        [
+            ("socket.gethostbyname", ("",)),
+            ("socket.gethostbyaddr", ("",)),
+            ("socket.getaddrinfo", ("", 9, 0, 0, 0)),
+        ],
+    )
+    def test_the_empty_host_is_not_checked_at_a_lookup(self, event, args, no_dns):
+        """It names this machine, and nothing is asked about it."""
+        tethered.activate(allow=[], allow_localhost=False)
+        _audit_hook(event, args)
+        assert not _core._allowed_hostnames
+        assert no_dns == []
+
+
+class TestOtherAddressFamilies:
+    """What happens to the addresses of sockets that are not IP sockets.
+
+    An address that begins with text and an integer is judged as a host and a
+    port, whatever the family; every other shape is let through unchecked.
+    ``docs/security.md`` states both.  The sockets are stand-ins: most of
+    these families exist on one platform or none, and some take root.
+    """
+
+    @staticmethod
+    def _family(name, number):
+        """A stand-in for a socket of a family this platform may not have."""
+        family = getattr(socket, name, number)
+        assert family not in _core._IP_FAMILIES
+        return types.SimpleNamespace(family=family)
+
+    _JUDGED = (
+        pytest.param("AF_PACKET", 17, ("lo", 0x0800), id="packet"),
+        pytest.param("AF_PACKET", 17, ("lo", 0x0800, 0, 1, b"\xff" * 6), id="packet-long"),
+        pytest.param("AF_BLUETOOTH", 31, ("00:11:22:33:44:55", 1), id="bluetooth-rfcomm"),
+        pytest.param("AF_BLUETOOTH", 31, ("00:11:22:33:44:55", 4097, 0, 1), id="bluetooth-l2cap"),
+        pytest.param("AF_CAN", 29, ("vcan0", 0x123, 0x456), id="can-isotp"),
+        pytest.param("AF_CAN", 29, ("vcan0", 0, 0x1F00, 0xFF), id="can-j1939"),
+    )
+
+    @pytest.mark.parametrize("mode", ["global", "scope"])
+    @pytest.mark.parametrize("event", ["socket.connect", "socket.sendto"])
+    @pytest.mark.parametrize(("name", "number", "address"), _JUDGED)
+    def test_text_and_an_integer_are_judged_as_host_and_port(
+        self, name, number, address, event, mode
+    ):
+        sock = self._family(name, number)
+        with _deny_all(mode), pytest.raises(tethered.EgressBlocked) as exc_info:
+            _audit_hook(event, (sock, address))
+        assert (exc_info.value.host, exc_info.value.port) == address[:2]
+        assert exc_info.value.scope_label == ("deny-all" if mode == "scope" else None)
+
+    def test_a_rule_for_the_text_allows_it(self):
+        """No such rule is documented; this is what one does."""
+        packet = self._family("AF_PACKET", 17)
+        tethered.activate(allow=["lo:2048"], allow_localhost=False)
+        _audit_hook("socket.sendto", (packet, ("lo", 0x0800)))
+        with pytest.raises(tethered.EgressBlocked):
+            _audit_hook("socket.sendto", (packet, ("eth0", 0x0800)))
+
+    @pytest.mark.parametrize("mode", ["global", "scope"])
+    @pytest.mark.parametrize("event", ["socket.connect", "socket.sendto", "socket.sendmsg"])
+    @pytest.mark.parametrize(
+        ("name", "number", "address"),
+        [
+            pytest.param("AF_UNIX", 1, "/var/run/docker.sock", id="unix"),
+            pytest.param("AF_UNIX", 1, b"/var/run/docker.sock", id="unix-bytes"),
+            pytest.param("AF_UNIX", 1, "\0abstract", id="unix-abstract"),
+            pytest.param("AF_VSOCK", 40, (2, 1024), id="vsock"),
+            pytest.param("AF_NETLINK", 16, (0, 0), id="netlink"),
+            pytest.param("AF_TIPC", 30, (1, 2, 3, 4), id="tipc"),
+            pytest.param("AF_CAN", 29, ("vcan0",), id="can-raw"),
+            pytest.param("AF_BLUETOOTH", 31, (0,), id="bluetooth-hci"),
+            pytest.param("AF_BLUETOOTH", 31, b"00:11:22:33:44:55", id="bluetooth-sco"),
+            pytest.param(
+                "AF_HYPERV",
+                34,
+                (
+                    "a42e7cda-d03f-480c-9cc2-a4de20abb878",
+                    "00000000-facb-11e6-bd58-64006a7986d3",
+                ),
+                id="hyperv",
+            ),
+        ],
+    )
+    def test_every_other_shape_is_not_checked(self, name, number, address, event, mode):
+        with _deny_all(mode):
+            _audit_hook(event, (self._family(name, number), address))
+
+    @pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="AF_UNIX not available")
+    def test_a_real_unix_socket_is_reached_under_a_policy_that_allows_nothing(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.chdir(tmp_path)  # a relative path: AF_UNIX takes about 100 bytes
+        with (
+            socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server,
+            socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client,
+        ):
+            server.bind("relay.sock")
+            server.listen(1)
+            with _deny_all("locked"):
+                client.connect("relay.sock")
+
+
 class TestAuditHookDirect:
     """Call _audit_hook directly (bypasses C audit system) for coverage."""
 
@@ -1555,19 +1912,34 @@ class TestAuditHookDirect:
         tethered.activate(allow=["nonexistent.invalid"])
         _audit_hook("socket.getaddrinfo", ("nonexistent.invalid", 80, 0, 0, 0))
 
-    def test_getaddrinfo_allowed_handles_non_os_error(self, monkeypatch):
-        """IP map resolution tolerates non-OSError from C-level getaddrinfo."""
+    @pytest.mark.parametrize(
+        ("host", "port"),
+        [
+            ("localhost", "no-such-service"),
+            ("localhost", object()),
+            (b"x" * 64 + b".example.com", 80),
+        ],
+        ids=["gaierror", "OSError", "UnicodeError"],
+    )
+    def test_getaddrinfo_allowed_handles_what_the_resolver_raises(self, host, port, caplog):
+        """The lookup for the IP map is best-effort: its failure is not the caller's."""
+        tethered.activate(allow=["*.example.com"])
+        with caplog.at_level(logging.DEBUG, logger="tethered"):
+            _audit_hook("socket.getaddrinfo", (host, port, 0, 0, 0))
+        (record,) = caplog.records
+        assert record.getMessage().startswith("tethered: lookup of ")
+        assert record.exc_info is not None
+        assert not _ip_to_hostname
+
+    @pytest.mark.skipif(_core._c_guardian is None, reason="C guardian extension not available")
+    def test_getaddrinfo_allowed_handles_a_lock_that_is_released_meanwhile(self, monkeypatch):
+        """``resolve()`` raises RuntimeError when the guardian is not active any more."""
         tethered.activate(allow=["api.example.com"])
-
-        def _boom(*_args, **_kwargs):
-            raise RuntimeError("unexpected resolver failure")
-
-        monkeypatch.setattr(_csocket, "getaddrinfo", _boom)
-        # Should not raise — the IP map population is best-effort
+        released = _FakeGuardian()
+        released.resolve = _core._c_guardian.resolve  # the real one, where nothing is locked
+        monkeypatch.setattr(_core, "_c_guardian", released)
         _audit_hook("socket.getaddrinfo", ("api.example.com", 443, 0, 0, 0))
-        # No IP mapping stored (resolution failed), but DNS-level check passed
-        with _ip_map_lock:
-            assert not any("api.example.com" in v for v in _ip_to_hostname.values())
+        assert not _ip_to_hostname
 
     def test_getaddrinfo_bypasses_monkey_patched_socket(self, monkeypatch):
         """IP map resolution uses C-level _socket, not monkey-patchable socket.
@@ -1610,22 +1982,6 @@ class TestAuditHookDirect:
         tethered.activate(allow=["*.example.com"])
         with pytest.raises(tethered.EgressBlocked):
             _audit_hook("socket.sendmsg", (None, ("192.0.2.1", 80)))
-
-    def test_reentrancy_guard_getaddrinfo(self):
-        tethered.activate(allow=["*.example.com"])
-        token = _in_hook.set(True)
-        try:
-            _audit_hook("socket.getaddrinfo", ("evil.test", 80, 0, 0, 0))
-        finally:
-            _in_hook.reset(token)
-
-    def test_reentrancy_guard_connect(self):
-        tethered.activate(allow=["*.example.com"])
-        token = _in_hook.set(True)
-        try:
-            _audit_hook("socket.connect", (None, ("192.0.2.1", 80)))
-        finally:
-            _in_hook.reset(token)
 
     def test_fail_open_getaddrinfo_direct(self, monkeypatch):
         tethered.activate(allow=["*.example.com"])
@@ -2045,7 +2401,7 @@ class TestSharedAddresses:
         fake_dns.table["api.example.com"] = ["203.0.113.7"]
         tethered.activate(allow=["api.example.com"], allow_localhost=False)
         _core._remember_allowed_hostname("api.example.com")
-        assert _core._fallback_resolve("::ffff:203.0.113.7", 443) == "api.example.com"
+        assert _core._fallback_resolve("::ffff:203.0.113.7", 443) == ("api.example.com",)
 
     # ── Bounds ──
 
@@ -2212,6 +2568,84 @@ class TestAllowedHostnamesRecording:
         assert [call[0] for call in no_dns] == ["other.invalid"]
 
 
+class TestNamesAScopeAllowsUnderALogOnlyPolicy:
+    """A log-only policy refuses a name that an enforcing scope allows.
+
+    The policy lets the call go ahead, so what counts is the scope, and it can
+    allow the connection by its name only if the lookup was recorded.  It was
+    not: the scope refused a host of its own allow list, and only while the
+    log-only policy was there.
+    """
+
+    NAME, IP = "db.mylib.invalid", "203.0.113.5"
+
+    @pytest.fixture(autouse=True)
+    def _log_only_policy(self, fake_dns):
+        fake_dns.table[self.NAME] = [self.IP]
+        tethered.activate(allow=["*.example.com"], log_only=True)
+
+    def _look_up(self, how):
+        args = (self.NAME, 5432, 0, 0, 0) if how == "getaddrinfo" else (self.NAME,)
+        _audit_hook(f"socket.{how}", args)
+
+    def _connect(self, port=5432):
+        _audit_hook("socket.connect", (None, (self.IP, port)))
+
+    lookups = pytest.mark.parametrize("how", ["getaddrinfo", "gethostbyname"])
+
+    @lookups
+    def test_the_scope_allows_its_host(self, how, caplog):
+        with tethered.scope(allow=[f"{self.NAME}:5432"], label="lib"):
+            self._look_up(how)
+            self._connect()
+            with pytest.raises(tethered.EgressBlocked) as exc_info:
+                self._connect(5433)
+        assert exc_info.value.scope_label == "lib"
+        # The log-only policy goes on reporting both, by the name.
+        assert f"would block connect to {self.NAME}:5432" in caplog.text
+
+    @lookups
+    def test_a_lookup_in_another_thread_counts_for_the_scope(self, how):
+        """asyncio looks names up in an executor thread, which does not carry the scope."""
+        with tethered.scope(allow=[self.NAME]):
+            context = contextvars.Context()
+            worker = threading.Thread(target=context.run, args=(self._look_up, how))
+            worker.start()
+            worker.join(30)
+            self._connect()
+
+    @lookups
+    def test_an_allowing_log_only_scope_is_enough(self, how, caplog):
+        """It enforces nothing, but would report a connection that its own list allows."""
+        with tethered.scope(allow=[self.NAME], log_only=True, label="lib"):
+            caplog.clear()
+            self._look_up(how)
+            self._connect()
+        assert len(caplog.messages) == 2  # the global policy's
+        assert "lib)" not in caplog.text
+
+    @lookups
+    def test_nothing_is_recorded_where_no_scope_can_need_it(self, how, fake_dns):
+        self._look_up(how)
+        with tethered.scope(allow=["*.example.com"], log_only=True):
+            self._look_up(how)
+        assert not _core._allowed_hostnames
+        assert not _ip_to_hostname
+        assert fake_dns.calls == []
+
+    @lookups
+    def test_a_name_a_scope_refuses_is_not_recorded(self, how, fake_dns):
+        with (
+            tethered.scope(allow=[self.NAME]),
+            tethered.scope(allow=["*.example.com"], label="inner"),
+            pytest.raises(tethered.EgressBlocked) as exc_info,
+        ):
+            self._look_up(how)
+        assert exc_info.value.scope_label == "inner"
+        assert not _core._allowed_hostnames
+        assert fake_dns.calls == []
+
+
 class TestFallbackSkippedWhenRawIPAllowed:
     """A connect to an unmapped address that every layer already allows by IP
     does not re-resolve the candidate hostnames: no name could change the
@@ -2269,11 +2703,10 @@ class TestFallbackSkippedWhenRawIPAllowed:
         assert calls == ["api.example.com"]
 
     def test_policy_error_is_not_treated_as_allowed(self, monkeypatch):
-        tethered.activate(allow=["198.51.100.0/24"])
-        cfg = _core._config
-        assert _core._allowed_by_every_layer(cfg, (), "198.51.100.7", 443) is True
+        policy = AllowPolicy(["198.51.100.0/24"])
+        assert _core._may_allow(policy, "198.51.100.7", 443) is True
         monkeypatch.setattr(AllowPolicy, "is_allowed", _raise_runtime)
-        assert _core._allowed_by_every_layer(cfg, (), "198.51.100.7", 443) is False
+        assert _core._may_allow(policy, "198.51.100.7", 443) is False
 
 
 class TestFallbackResolve:
@@ -2282,10 +2715,10 @@ class TestFallbackResolve:
     Mocks ``_csocket.getaddrinfo`` (non-locked path) and ``_c_guardian.is_active`` /
     ``_c_guardian.resolve`` (locked path) so the tests stay offline.  Exercises:
 
-    - Empty candidate pool → returns ``None`` immediately.
-    - Match found → returns hostname AND enriches ``_ip_to_hostname``.
-    - No match → returns ``None`` after iterating all candidates.
-    - Per-hostname resolve exceptions → swallowed; loop continues.
+    - Empty candidate pool → returns the known names (here none) immediately.
+    - Match found → returns the hostname in front AND enriches ``_ip_to_hostname``.
+    - No match → returns the known names after iterating all candidates.
+    - A candidate that cannot be resolved → passed over; loop continues.
     - Bound by ``_FALLBACK_RESOLVE_MAX_CANDIDATES``.
     - LRU eviction of ``_ip_to_hostname`` during enrichment.
     - Locked-mode branch routes through ``_c_guardian.resolve``.
@@ -2296,10 +2729,10 @@ class TestFallbackResolve:
         """Build a fake getaddrinfo result list for the given IPs."""
         return [(0, 0, 0, "", (ip, 0)) for ip in ips]
 
-    def test_returns_none_when_no_candidates(self):
-        """Empty ``_allowed_hostnames`` → no work, immediate ``None``."""
+    def test_returns_nothing_when_no_candidates(self):
+        """Empty ``_allowed_hostnames`` → no work."""
         # No activate() and the cleanup fixture clears the pool, so we start empty.
-        assert _core._fallback_resolve("203.0.113.1", 443) is None
+        assert _core._fallback_resolve("203.0.113.1", 443) == ()
 
     def test_finds_matching_ip(self, monkeypatch):
         """Re-resolve hits and returns the matching hostname."""
@@ -2312,13 +2745,13 @@ class TestFallbackResolve:
             "getaddrinfo",
             lambda *a, **kw: self._fake_addrinfo("203.0.113.99"),
         )
-        assert _core._fallback_resolve("203.0.113.99", 443) == "api.example.com"
+        assert _core._fallback_resolve("203.0.113.99", 443) == ("api.example.com",)
         # IP map enriched for the fast path on the next connect.
         with _ip_map_lock:
             assert _ip_to_hostname.get("203.0.113.99") == ("api.example.com",)
 
-    def test_returns_none_when_no_candidate_matches(self, monkeypatch):
-        """All candidates resolve, none match the target IP → ``None``."""
+    def test_returns_nothing_when_no_candidate_matches(self, monkeypatch):
+        """All candidates resolve, none match the target IP → no name."""
         tethered.activate(allow=["*.example.com"])
         with _ip_map_lock:
             _core._allowed_hostnames["a.example.com"] = None
@@ -2329,27 +2762,21 @@ class TestFallbackResolve:
             "getaddrinfo",
             lambda host, *a, **kw: self._fake_addrinfo("198.51.100.1"),
         )
-        assert _core._fallback_resolve("203.0.113.99", 443) is None
+        assert _core._fallback_resolve("203.0.113.99", 443) == ()
 
-    def test_per_hostname_exception_swallowed(self, monkeypatch):
-        """A failing resolve doesn't abort the search — next candidate still tried."""
-        tethered.activate(allow=["*.example.com"])
-        # Insert ``good`` first so it's the OLDER entry; ``bad`` becomes the
-        # newest and is tried FIRST (LRU iteration is newest-first).  The bad
-        # one raises, exception is swallowed, the loop continues to ``good``
-        # which matches.
-        with _ip_map_lock:
-            _core._allowed_hostnames.clear()
-            _core._allowed_hostnames["good.example.com"] = None
-            _core._allowed_hostnames["bad.example.com"] = None
-
-        def fake(host, *a, **kw):
-            if host == "good.example.com":
-                return self._fake_addrinfo("203.0.113.42")
-            raise OSError("simulated resolver failure")
-
-        monkeypatch.setattr(_core._csocket, "getaddrinfo", fake)
-        assert _core._fallback_resolve("203.0.113.42", 443) == "good.example.com"
+    def test_a_candidate_that_cannot_be_resolved_is_passed_over(self, caplog):
+        """A failing lookup doesn't abort the search: the next candidate is still tried."""
+        tethered.activate(allow=["*.example.com", "localhost"], allow_localhost=False)
+        # The newest candidate is tried first.  No resolver takes this one,
+        # so its lookup fails without asking anyone.
+        unencodable = "x" * 64 + ".example.com"
+        _core._remember_allowed_hostname("localhost")
+        _core._remember_allowed_hostname(unencodable)
+        with caplog.at_level(logging.DEBUG, logger="tethered"):
+            assert _core._fallback_resolve("127.0.0.1", 443) == ("localhost",)
+        assert caplog.records[0].getMessage() == (
+            f"tethered: lookup of {unencodable} failed (best-effort, non-fatal)"
+        )
 
     def test_bounded_by_max_candidates(self, monkeypatch):
         """Iteration stops at ``_FALLBACK_RESOLVE_MAX_CANDIDATES`` even when no match."""
@@ -2368,7 +2795,7 @@ class TestFallbackResolve:
             return self._fake_addrinfo("198.51.100.1")  # never matches target
 
         monkeypatch.setattr(_core._csocket, "getaddrinfo", fake)
-        assert _core._fallback_resolve("203.0.113.99", 443) is None
+        assert _core._fallback_resolve("203.0.113.99", 443) == ()
         assert call_count == _core._FALLBACK_RESOLVE_MAX_CANDIDATES
 
     def test_enrichment_evicts_when_ip_map_full(self, monkeypatch):
@@ -2388,7 +2815,7 @@ class TestFallbackResolve:
             lambda *a, **kw: self._fake_addrinfo("203.0.113.42"),
         )
         result = _core._fallback_resolve("203.0.113.42", 443)
-        assert result == "h.example.com"
+        assert result == ("h.example.com",)
         with _ip_map_lock:
             # The new IP was inserted; the oldest sentinel was evicted.
             assert "203.0.113.42" in _ip_to_hostname
@@ -2407,7 +2834,7 @@ class TestFallbackResolve:
             "getaddrinfo",
             lambda *a, **kw: self._fake_addrinfo("203.0.113.5"),
         )
-        assert _core._fallback_resolve("203.0.113.5", 443) == "new.example.com"
+        assert _core._fallback_resolve("203.0.113.5", 443) == ("new.example.com",)
         with _ip_map_lock:
             # Most recent name first; the earlier name for the address is kept.
             assert _ip_to_hostname["203.0.113.5"] == ("new.example.com", "stale.example.com")
@@ -2420,7 +2847,7 @@ class TestFallbackResolve:
 
         # Pretend the C guardian is active even though it isn't (mock both probes).
         monkeypatch.setattr(_core, "_c_guardian", _FakeGuardian())
-        assert _core._fallback_resolve("203.0.113.7", 443) == "api.example.com"
+        assert _core._fallback_resolve("203.0.113.7", 443) == ("api.example.com",)
 
     def test_recent_first_iteration_order(self, monkeypatch):
         """Most-recently-allowed hostname is tried first (LRU order, newest-first)."""
@@ -2437,7 +2864,7 @@ class TestFallbackResolve:
             return self._fake_addrinfo("203.0.113.99")  # always matches
 
         monkeypatch.setattr(_core._csocket, "getaddrinfo", fake)
-        assert _core._fallback_resolve("203.0.113.99", 443) == "new.example.com"
+        assert _core._fallback_resolve("203.0.113.99", 443) == ("new.example.com",)
         assert attempted == ["new.example.com"]  # stopped at first match
 
     def test_handle_connect_calls_fallback_on_miss(self, monkeypatch):
@@ -2470,7 +2897,7 @@ class TestFallbackResolve:
         """A genuinely-disallowed IP is still blocked after the fallback.
 
         Fallback iterates the candidate pool, none resolves to the target IP,
-        returns ``None`` — the connect-time policy check then sees the bare
+        so there is no name — the connect-time policy check then sees the bare
         IP, which doesn't match any hostname allow rule, and blocks.
         """
         tethered.activate(allow=["api.example.com"])
@@ -2485,6 +2912,1412 @@ class TestFallbackResolve:
         )
         with pytest.raises(tethered.EgressBlocked):
             _audit_hook("socket.connect", (None, ("203.0.113.99", 443)))
+
+
+class TestFallbackForAnAddressWithNames:
+    """An address several hosts share is searched for the name that allows it.
+
+    The search used to run only for an address without a name.  One that was
+    known under a name that did not satisfy the policy was refused, though a
+    host that does satisfy it had just been looked up and lives there too.
+    """
+
+    SHARED = "203.0.113.7"
+
+    @pytest.fixture
+    def shared(self, fake_dns):
+        """Three hosts on one address; returns the names tethered looks up from here on."""
+        for name in ("a.example.com", "b.example.com", "c.example.com"):
+            fake_dns.table[name] = [self.SHARED]
+
+        class Lookups:
+            calls = fake_dns.calls
+
+            @property
+            def names(self) -> list[str]:
+                return [call[0] for call in self.calls]
+
+        return Lookups()
+
+    @staticmethod
+    def _known_under(name: str, *candidates: str) -> None:
+        """Look ``name`` up as an application does, and make candidates of the rest.
+
+        A candidate without a mapping is what ``gethostbyname()`` leaves, and
+        ``getaddrinfo()`` when tethered's own answer differs from the caller's.
+        """
+        _audit_hook("socket.getaddrinfo", (name, None, 0, 0, 0))
+        for candidate in candidates:
+            _audit_hook("socket.gethostbyname", (candidate,))
+
+    def _connect(self, port: int = 443) -> None:
+        _audit_hook("socket.connect", (None, (self.SHARED, port)))
+
+    def test_global_policy_by_port(self, shared, caplog):
+        tethered.activate(allow=["a.example.com:443", "b.example.com:5432"], allow_localhost=False)
+        self._known_under("a.example.com", "b.example.com")
+        shared.calls.clear()
+        with caplog.at_level(logging.WARNING, logger="tethered"):
+            self._connect(5432)
+        assert shared.names == ["b.example.com"]
+        assert caplog.records == []
+        # Known from now on: nothing is searched for the next one.
+        self._connect(5432)
+        self._connect(443)
+        assert shared.names == ["b.example.com"]
+
+    def test_scope(self, shared, caplog):
+        tethered.activate(allow=["*.example.com"], allow_localhost=False)
+        self._known_under("a.example.com", "b.example.com")
+        shared.calls.clear()
+        with (
+            caplog.at_level(logging.WARNING, logger="tethered"),
+            tethered.scope(allow=["b.example.com"], allow_localhost=False),
+        ):
+            self._connect()
+        assert shared.names == ["b.example.com"]
+        assert caplog.records == []
+
+    def test_each_layer_may_be_satisfied_by_a_name_of_its_own(self, shared):
+        """As it is for the names an address already has."""
+        tethered.activate(allow=["*.example.com"], allow_localhost=False)
+        self._known_under("a.example.com", "b.example.com", "c.example.com")
+        shared.calls.clear()
+        with (
+            tethered.scope(allow=["b.example.com"], allow_localhost=False),
+            tethered.scope(allow=["c.example.com"], allow_localhost=False),
+        ):
+            self._connect()
+        assert shared.names == ["c.example.com", "b.example.com"]
+        with _ip_map_lock:
+            assert _ip_to_hostname[self.SHARED] == (
+                "b.example.com",
+                "c.example.com",
+                "a.example.com",
+            )
+
+    def test_an_address_without_a_name_is_searched_for_the_one_that_allows_it(self, shared):
+        """The first name found used to end the search, whatever it was worth."""
+        tethered.activate(allow=["a.example.com:443", "b.example.com:5432"], allow_localhost=False)
+        for name in ("a.example.com", "b.example.com"):
+            _audit_hook("socket.gethostbyname", (name,))
+        self._connect(443)  # b is the newer one, and found first
+        assert shared.names == ["b.example.com", "a.example.com"]
+
+    def test_only_a_candidate_that_can_help_is_looked_up(self, shared):
+        tethered.activate(allow=["a.example.com:443", "b.example.com:5432"], allow_localhost=False)
+        self._known_under("a.example.com", "b.example.com")
+        shared.calls.clear()
+        with pytest.raises(tethered.EgressBlocked) as refused:
+            self._connect(22)
+        assert shared.names == []
+        assert refused.value.resolved_from == "a.example.com"
+
+    def test_a_refusal_names_the_name_seen_last(self, shared, caplog):
+        """And is reported once, with what the search found taken into account."""
+        blocked = []
+        tethered.activate(
+            allow=["*.example.com"], allow_localhost=False, on_blocked=lambda *a: blocked.append(a)
+        )
+        self._known_under("a.example.com", "b.example.com")
+        with (
+            caplog.at_level(logging.WARNING, logger="tethered"),
+            tethered.scope(allow=["elsewhere.example.com"], allow_localhost=False, label="narrow"),
+            pytest.raises(tethered.EgressBlocked) as refused,
+        ):
+            self._connect()
+        assert refused.value.resolved_from == "a.example.com"
+        assert refused.value.scope_label == "narrow"
+        assert len(caplog.records) == 1
+        assert blocked == []
+
+    def test_the_search_is_bounded_as_for_an_unnamed_address(self, shared):
+        """At most the cap, over the same candidates, whether or not they can help."""
+        limit = _core._FALLBACK_RESOLVE_MAX_CANDIDATES
+        tethered.activate(allow=["*.example.com"], allow_localhost=False)
+        self._known_under("a.example.com", *(f"h{i}.example.com" for i in range(limit + 20)))
+        for allowed in ([f"h{i}.example.com" for i in range(limit + 20)], ["h0.example.com"]):
+            shared.calls.clear()
+            with (
+                tethered.scope(allow=allowed, allow_localhost=False),
+                pytest.raises(tethered.EgressBlocked),
+            ):
+                self._connect()
+            assert len(shared.names) == (limit if len(allowed) > 1 else 0)
+
+    def test_a_known_name_is_not_looked_up_again(self, shared):
+        tethered.activate(allow=["*.example.com"], allow_localhost=False)
+        self._known_under("a.example.com")
+        shared.calls.clear()
+        with (
+            tethered.scope(allow=["*.example.com:80"], allow_localhost=False),
+            pytest.raises(tethered.EgressBlocked),
+        ):
+            self._connect()
+        assert shared.names == []
+
+    def test_nothing_is_searched_for_an_allowed_connect(self, shared):
+        tethered.activate(allow=["*.example.com"], allow_localhost=False)
+        self._known_under("a.example.com", "b.example.com")
+        shared.calls.clear()
+        self._connect()
+        assert shared.names == []
+
+    def test_a_log_only_layer_is_searched_for_too(self, shared, caplog):
+        """What would be allowed is not reported as something that would be blocked."""
+        tethered.activate(
+            allow=["a.example.com:443", "b.example.com:5432"], allow_localhost=False, log_only=True
+        )
+        self._known_under("a.example.com", "b.example.com")
+        with caplog.at_level(logging.WARNING, logger="tethered"):
+            self._connect(5432)
+        assert caplog.records == []
+
+
+class _ErrorInTheCheck(Exception):
+    pass
+
+
+class TestErrorsInThePolicyCheck:
+    """An error counts as "allowed", or under ``fail_closed`` as any other "not allowed"."""
+
+    CALLS: ClassVar = {
+        "socket.getaddrinfo": (("db.example.com", 5432, 0, 0, 0), ("db.example.com", None)),
+        "socket.gethostbyname": (("db.example.com",), ("db.example.com", None)),
+        "socket.connect": ((None, ("203.0.113.7", 5432)), ("203.0.113.7", 5432)),
+    }
+
+    @pytest.fixture(params=CALLS)
+    def call(self, request, no_dns, monkeypatch):
+        """Returns ``(call it, what on_blocked gets)``; every policy check raises."""
+        args, destination = self.CALLS[request.param]
+
+        def is_allowed(*args, **kwargs):
+            raise _ErrorInTheCheck
+
+        monkeypatch.setattr(AllowPolicy, "is_allowed", is_allowed)
+        return functools.partial(_audit_hook, request.param, args), destination
+
+    @staticmethod
+    def _levels(caplog) -> list[int]:
+        """The levels of the lines, the first of which has to carry the error."""
+        first = caplog.records[0]
+        assert first.exc_info is not None
+        assert first.exc_info[0] is _ErrorInTheCheck
+        assert "error checking policy for " in first.getMessage()
+        return [record.levelno for record in caplog.records]
+
+    def test_fail_closed_and_log_only_lets_the_call_through(self, call, caplog):
+        """A log-only policy refuses nothing.  This raised ``EgressBlocked``."""
+        make, destination = call
+        blocked = []
+        tethered.activate(
+            allow=["*.example.com"],
+            log_only=True,
+            fail_closed=True,
+            on_blocked=lambda *a: blocked.append(a),
+        )
+        with caplog.at_level(logging.WARNING, logger="tethered"):
+            make()
+        assert self._levels(caplog) == [logging.ERROR, logging.WARNING]
+        assert caplog.records[0].getMessage().endswith("failing closed")
+        assert "would block" in caplog.records[1].getMessage()
+        assert blocked == [destination]
+
+    def test_fail_closed_refuses_like_any_other_refusal(self, call, caplog):
+        make, destination = call
+        blocked = []
+        tethered.activate(
+            allow=["*.example.com"], fail_closed=True, on_blocked=lambda *a: blocked.append(a)
+        )
+        with (
+            caplog.at_level(logging.WARNING, logger="tethered"),
+            tethered.scope(allow=["*.example.com"], hint="ask for it in the allow list"),
+            pytest.raises(tethered.EgressBlocked) as refused,
+        ):
+            make()
+        assert (refused.value.host, refused.value.port) == destination
+        assert refused.value.scope_hint == "ask for it in the allow list"
+        assert self._levels(caplog)[0] == logging.ERROR
+        assert "tethered: blocked " in caplog.records[-1].getMessage()
+        assert blocked == [destination]
+
+    def test_an_enforcing_scope_still_refuses_under_a_log_only_policy(self, call):
+        make, _ = call
+        tethered.activate(allow=["*.example.com"], log_only=True, fail_closed=True)
+        with (
+            tethered.scope(allow=["*.example.com"], fail_closed=True, label="strict"),
+            pytest.raises(tethered.EgressBlocked) as refused,
+        ):
+            make()
+        assert refused.value.scope_label == "strict"
+
+    @pytest.mark.parametrize("fail_closed", [True, False], ids=["fail-closed", "fail-open"])
+    def test_a_scope_logs_it_as_the_global_policy_does(self, call, fail_closed, caplog):
+        """A fail-closed scope only said that it refused, and nothing of the error."""
+        make, _ = call
+        with (
+            caplog.at_level(logging.WARNING, logger="tethered"),
+            tethered.scope(allow=["*.example.com"], fail_closed=fail_closed, label="strict"),
+            pytest.raises(tethered.EgressBlocked) if fail_closed else contextlib.nullcontext(),
+        ):
+            make()
+        error, *rest = caplog.records
+        assert error.exc_info is not None
+        assert error.exc_info[0] is _ErrorInTheCheck
+        assert error.levelno == (logging.ERROR if fail_closed else logging.WARNING)
+        assert error.getMessage().startswith("tethered: error checking strict for ")
+        assert error.getMessage().endswith("failing closed" if fail_closed else "failing open")
+        assert ["blocked" in record.getMessage() for record in rest] == [True] * fail_closed
+
+    def test_a_connect_that_is_checked_twice_logs_it_once(self, fake_dns, monkeypatch, caplog):
+        """The search for another name finds one, and the check is made, and fails, again."""
+        checked = []
+
+        def is_allowed(self, host, port=None, **kwargs):
+            checked.append(host)
+            raise _ErrorInTheCheck
+
+        monkeypatch.setattr(AllowPolicy, "is_allowed", is_allowed)
+        fake_dns.table["db.example.com"] = ["203.0.113.7"]
+        tethered.activate(allow=["*.example.com"], fail_closed=True)
+        _core._remember_allowed_hostname("db.example.com")
+        with (
+            caplog.at_level(logging.WARNING, logger="tethered"),
+            tethered.scope(allow=["*.example.com"], fail_closed=True, label="strict"),
+            pytest.raises(tethered.EgressBlocked),
+        ):
+            _audit_hook("socket.connect", (None, ("203.0.113.7", 5432)))
+        # By each of the two layers, first for the address and in the end for the name.
+        assert checked[:2] == ["203.0.113.7"] * 2
+        assert checked[-2:] == ["db.example.com"] * 2
+        errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+        assert errors == [
+            "tethered: error checking policy for 203.0.113.7:5432, failing closed",
+            "tethered: error checking strict for 203.0.113.7:5432, failing closed",
+        ]
+
+    def test_fail_open_says_so_once_and_lets_the_call_through(self, call, caplog):
+        make, _ = call
+        tethered.activate(allow=["*.example.com"])
+        with caplog.at_level(logging.WARNING, logger="tethered"):
+            make()
+        assert self._levels(caplog) == [logging.WARNING]
+        assert caplog.records[0].getMessage().endswith("failing open")
+
+
+def _attempt(port: int) -> str:
+    """Connect to a loopback port with a real socket; what came of it."""
+    with socket.socket() as client:
+        client.settimeout(5)
+        try:
+            client.connect(("127.0.0.1", port))
+        except tethered.EgressBlocked:
+            return "refused"
+        return "connected"
+
+
+class _HostName(enum.StrEnum):
+    LOCAL = "localhost"
+
+
+# The two ways to a lookup of tethered's own: an application's lookup, and a
+# connect to an address that no name is known for.
+_own_lookups = pytest.mark.parametrize("way", ["getaddrinfo", "connect"])
+
+
+class TestOwnLookups:
+    """Of all events, only the one that tethered's own resolver call raises is let through.
+
+    There used to be a context variable that said "inside tethered", which
+    everything in the same context was let through by, and what copied the
+    context meanwhile (a task) for as long as it lived.  Now the event is
+    known by the host object it carries.
+    """
+
+    ALLOWED = "allowed.example.com"
+
+    @pytest.fixture
+    def during(self, monkeypatch):
+        """Install a resolver that calls ``during.call(host)`` before it answers."""
+
+        class During:
+            def __init__(self) -> None:
+                self.hosts: list[str] = []
+                self.call = lambda host: None
+
+            def resolver(self, host, port, *rest):
+                self.hosts.append(host)
+                self.call(host)
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.7", 0))]
+
+        during = During()
+        monkeypatch.setattr(_csocket, "getaddrinfo", during.resolver)
+        return during
+
+    def _look_up(self, way: str) -> None:
+        if way == "getaddrinfo":
+            _audit_hook("socket.getaddrinfo", (self.ALLOWED, 443, 0, 0, 0))
+        else:
+            _core._remember_allowed_hostname(self.ALLOWED)
+            _audit_hook("socket.connect", (None, ("203.0.113.7", 443)))
+
+    @_own_lookups
+    def test_what_runs_during_the_lookup_is_checked(self, way, during, tcp_listener):
+        """In the same thread and the same context, as a signal handler runs."""
+        tethered.activate(allow=[self.ALLOWED], allow_localhost=False)
+        seen, contexts = [], []
+
+        def call(host):
+            during.call = lambda host: None  # (the connect searches, which looks names up)
+            seen.append(_attempt(tcp_listener))
+            with pytest.raises(tethered.EgressBlocked):
+                _audit_hook("socket.getaddrinfo", ("forbidden.test", 443, 0, 0, 0))
+            contexts.append(contextvars.copy_context())
+
+        during.call = call
+        self._look_up(way)
+        assert seen == ["refused"]
+        # A task created meanwhile runs in such a copy.
+        assert contexts[0].run(_attempt, tcp_listener) == "refused"
+        with pytest.raises(tethered.EgressBlocked):
+            contexts[0].run(_audit_hook, "socket.getaddrinfo", ("forbidden.test", 443, 0, 0, 0))
+
+    def test_the_lookups_event_passes_once(self, during):
+        tethered.activate(allow=[self.ALLOWED], allow_localhost=False)
+
+        def call(host):
+            during.call = lambda host: None
+            with tethered.scope(allow=["other.example.com"], allow_localhost=False):
+                # Another name, looked up meanwhile, is judged ...
+                with pytest.raises(tethered.EgressBlocked):
+                    _audit_hook("socket.getaddrinfo", ("else.example.com", 443, 0, 0, 0))
+                # ... tethered's own event passes, ...
+                _audit_hook("socket.getaddrinfo", (host, 443, 0, 0, 0))
+                # ... and whoever has kept its host, or names it again, has nothing.
+                with pytest.raises(tethered.EgressBlocked):
+                    _audit_hook("socket.getaddrinfo", (host, 443, 0, 0, 0))
+                with pytest.raises(tethered.EgressBlocked):
+                    _audit_hook("socket.getaddrinfo", (str.__str__(host), 443, 0, 0, 0))
+
+        during.call = call
+        self._look_up("getaddrinfo")
+        assert during.hosts == [self.ALLOWED]
+
+    @pytest.mark.parametrize(
+        "copy",
+        [str.__str__, str.upper, lambda host: host + ".", str.encode],
+        ids=["text", "upper-case", "trailing-dot", "bytes"],
+    )
+    @_own_lookups
+    def test_a_copy_of_the_host_is_the_lookups_event_too(self, way, copy, during):
+        """A resolver that something has wrapped may hand on another object than it was given.
+
+        The event is then known by the name it carries, in the thread that
+        makes the lookup, and once like the object.  Judged as a lookup of
+        the application's, it would be allowed and looked up by tethered
+        again, through the same wrapper, until the recursion limit.
+        """
+        tethered.activate(allow=[self.ALLOWED], allow_localhost=False)
+
+        def call(host):
+            during.call = lambda host: None
+            with tethered.scope(allow=["other.example.com"], allow_localhost=False):
+                _audit_hook("socket.getaddrinfo", (copy(host), 443, 0, 0, 0))
+                with pytest.raises(tethered.EgressBlocked):
+                    _audit_hook("socket.getaddrinfo", (copy(host), 443, 0, 0, 0))
+                with pytest.raises(tethered.EgressBlocked):
+                    _audit_hook("socket.getaddrinfo", (host, 443, 0, 0, 0))
+
+        during.call = call
+        self._look_up(way)
+        assert during.hosts == [self.ALLOWED]
+
+    def test_a_lookup_inside_a_lookup_leaves_the_outer_one_its_event(self, during):
+        """A signal handler looks another name up before the resolver has raised its event."""
+        second = "second.example.com"
+        tethered.activate(allow=[self.ALLOWED, second], allow_localhost=False)
+
+        def call(host):
+            during.call = lambda host: None
+            _audit_hook("socket.getaddrinfo", (second, 443, 0, 0, 0))
+            with tethered.scope(allow=["other.example.com"], allow_localhost=False):
+                with pytest.raises(tethered.EgressBlocked):
+                    _audit_hook("socket.getaddrinfo", (second, 443, 0, 0, 0))
+                _audit_hook("socket.getaddrinfo", (str.__str__(host), 443, 0, 0, 0))
+
+        during.call = call
+        self._look_up("getaddrinfo")
+        assert during.hosts == [self.ALLOWED, second]
+
+    def test_another_thread_that_names_the_host_meanwhile_is_judged(self, during):
+        tethered.activate(allow=[self.ALLOWED], allow_localhost=False)
+        seen = []
+
+        def elsewhere():
+            with tethered.scope(allow=["other.example.com"], allow_localhost=False):
+                try:
+                    _audit_hook("socket.getaddrinfo", (self.ALLOWED, 443, 0, 0, 0))
+                except tethered.EgressBlocked:
+                    seen.append("refused")
+
+        def call(host):
+            during.call = lambda host: None
+            thread = threading.Thread(target=elsewhere)
+            thread.start()
+            thread.join(30)
+
+        during.call = call
+        self._look_up("getaddrinfo")
+        assert seen == ["refused"]
+
+    def test_a_wrapped_resolver_that_copies_the_host(self, monkeypatch):
+        """End to end, through the real events: two lookups, as without the wrapper."""
+        genuine = _csocket.getaddrinfo
+        hosts = []
+
+        def wrapper(host, *args):
+            hosts.append(host)
+            return genuine(str.__str__(host).encode().decode(), *args)
+
+        monkeypatch.setattr(_csocket, "getaddrinfo", wrapper)
+        tethered.activate(allow=["localhost"], allow_localhost=False)
+        assert socket.getaddrinfo("localhost", 80, socket.AF_INET)
+        assert hosts == ["localhost", "localhost"]
+        with _ip_map_lock:
+            assert _ip_to_hostname["127.0.0.1"] == ("localhost",)
+
+    def test_nothing_is_left_when_the_event_never_came(self, during):
+        """The stand-in resolver raises none."""
+        tethered.activate(allow=[self.ALLOWED], allow_localhost=False)
+        self._look_up("getaddrinfo")
+        with tethered.scope(allow=["other.example.com"], allow_localhost=False):
+            for host in (during.hosts[0], self.ALLOWED):
+                with pytest.raises(tethered.EgressBlocked):
+                    _audit_hook("socket.getaddrinfo", (host, 443, 0, 0, 0))
+
+    def test_another_threads_calls_are_checked_meanwhile(self, during, tcp_listener):
+        """And that thread is not held up by the one that waits for its answer."""
+        tethered.activate(allow=[self.ALLOWED], allow_localhost=False)
+        seen = []
+
+        def call(host):
+            during.call = lambda host: None
+            thread = threading.Thread(target=lambda: seen.append(_attempt(tcp_listener)))
+            thread.start()
+            thread.join(30)
+
+        during.call = call
+        self._look_up("getaddrinfo")
+        assert seen == ["refused"]
+
+    def test_a_host_that_is_an_enum_is_looked_up_by_its_value(self):
+        """``str()`` of a member need not be the text a call is given: ask for the text."""
+        tethered.activate(allow=["localhost"], allow_localhost=False)
+        socket.getaddrinfo(_HostName.LOCAL, 80, socket.AF_INET)
+        with _ip_map_lock:
+            assert _ip_to_hostname["127.0.0.1"] == ("localhost",)
+
+    @pytest.mark.parametrize("error", [_ErrorInTheCheck("deadline"), TimeoutError("deadline")])
+    @_own_lookups
+    def test_an_exception_of_other_code_reaches_the_caller(self, way, error, during):
+        """What a signal handler raises is meant for the code it interrupted."""
+        tethered.activate(allow=[self.ALLOWED], allow_localhost=False)
+
+        def call(host):
+            raise error
+
+        during.call = call
+        with pytest.raises(type(error)) as raised:
+            self._look_up(way)
+        assert raised.value is error
+
+    def test_an_exception_no_resolver_raises_reaches_the_caller(self, monkeypatch):
+        """Whatever its traceback says: ``PyThreadState_SetAsyncExc`` leaves no frame in it."""
+        tethered.activate(allow=[self.ALLOWED], allow_localhost=False)
+        monkeypatch.setattr(_csocket, "getaddrinfo", len)  # C code, raises TypeError
+        with pytest.raises(TypeError):
+            self._look_up("getaddrinfo")
+
+
+# A signal arrives while tethered makes a lookup of its own, in a process of
+# its own: a handler can only be installed in the main thread, and the fault
+# this is about left the process with tethered's flag set for good.
+_SIGNAL_DURING_A_LOOKUP = """
+import _socket, asyncio, json, signal, socket, sys, time
+import tethered
+import tethered._core as core
+
+way, locked, trigger, action = sys.argv[1], sys.argv[2] == "locked", sys.argv[3], sys.argv[4]
+
+
+class Deadline(Exception):
+    pass
+
+
+servers = [socket.create_server(("127.0.0.1", 0)) for _ in range(2)]
+allowed, forbidden = (server.getsockname()[1] for server in servers)
+number = signal.SIGALRM if trigger == "setitimer" else signal.SIGINT
+result = {}
+tasks = []
+genuine = _socket.getaddrinfo
+lookups_until_the_signal = 0
+
+
+def interrupted(*args):
+    # The resolver, with the signal that arrives before it has raised its event.
+    global lookups_until_the_signal
+    lookups_until_the_signal -= 1
+    if lookups_until_the_signal == 0:
+        if trigger == "setitimer":
+            signal.setitimer(signal.ITIMER_REAL, 0.01)
+        else:
+            signal.raise_signal(number)
+        while "handler" not in result:
+            time.sleep(0.01)
+    return genuine(*args)
+
+
+def attempt(port):
+    with socket.socket() as client:
+        client.settimeout(10)
+        try:
+            client.connect(("127.0.0.1", port))
+        except tethered.EgressBlocked:
+            return "refused"
+        return "connected"
+
+
+def handler(*_):
+    result["handler"] = action
+    if action == "connect":
+        async def later():
+            return attempt(forbidden)
+
+        tasks.append(asyncio.get_running_loop().create_task(later()))
+        result["handler"] = attempt(forbidden)
+        result["handler, allowed"] = attempt(allowed)
+    elif action == "Deadline":
+        raise Deadline("too long")
+    elif action == "TimeoutError":
+        raise TimeoutError("too long")
+
+
+async def main():
+    global lookups_until_the_signal
+    signal.signal(number, handler)
+    _socket.getaddrinfo = interrupted
+    tethered.activate(
+        allow=[f"localhost:{allowed}"],
+        allow_localhost=False,
+        locked=locked,
+        lock_token=object() if locked else None,
+    )
+    try:
+        if way == "getaddrinfo":
+            lookups_until_the_signal = 2  # (the first is the application's)
+            socket.getaddrinfo("localhost", allowed, socket.AF_INET)
+        else:
+            core._remember_allowed_hostname("localhost")
+            lookups_until_the_signal = 1
+            attempt(allowed)
+    except Exception as exc:
+        result["raised"] = type(exc).__name__
+    for task in tasks:
+        result["task"] = await task
+    socket.getaddrinfo("localhost", allowed, socket.AF_INET)
+    result["afterwards"] = [attempt(allowed), attempt(forbidden)]
+
+
+asyncio.run(main())
+print(json.dumps(result), flush=True)
+"""
+
+
+class TestSignalDuringALookup:
+    """A signal handler runs in the thread and the context it interrupts.
+
+    There it creates tasks, connects, and raises: nothing of it may be let
+    through, refused, or lost, for the moment at which the signal arrived.
+    """
+
+    @pytest.fixture(params=["raise_signal", "setitimer"])
+    def trigger(self, request):
+        if request.param == "setitimer" and not hasattr(signal, "setitimer"):
+            pytest.skip("no interval timers on this platform")
+        return request.param
+
+    @staticmethod
+    def _run(*args: str) -> dict[str, object]:
+        if "locked" in args and _core._c_guardian is None:
+            pytest.skip("C guardian extension not available")
+        done = subprocess.run(
+            [sys.executable, "-c", _SIGNAL_DURING_A_LOOKUP, *args],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        assert done.returncode == 0, done.stderr
+        assert "TAMPER DETECTED" not in done.stderr
+        return json.loads(done.stdout)
+
+    @pytest.mark.parametrize("lock", ["unlocked", "locked"])
+    @_own_lookups
+    def test_what_the_handler_and_its_task_connect_to_is_checked(self, way, lock, trigger):
+        assert self._run(way, lock, trigger, "connect") == {
+            "handler": "refused",
+            # (Allowed by a name that the interrupted lookup is about to find
+            # out: searched for, as for any address without a name.)
+            "handler, allowed": "connected",
+            "task": "refused",
+            "afterwards": ["connected", "refused"],
+        }
+
+    @pytest.mark.parametrize("error", ["Deadline", "TimeoutError"])
+    @pytest.mark.parametrize("lock", ["unlocked", "locked"])
+    @_own_lookups
+    def test_what_the_handler_raises_reaches_the_caller(self, way, lock, trigger, error):
+        assert self._run(way, lock, trigger, error) == {
+            "handler": error,
+            "raised": error,
+            "afterwards": ["connected", "refused"],
+        }
+
+    def test_a_handler_can_connect_while_the_address_map_is_being_written(self):
+        """It runs inside the block that holds the map's lock, and needs it again."""
+        code = (
+            "import signal, socket\n"
+            "import tethered, tethered._core as core\n"
+            "record, seen = core._record_ip_name, []\n"
+            "def handler(*_):\n"
+            "    try:\n"
+            "        socket.socket().connect(('127.0.0.1', 9))\n"
+            "    except tethered.EgressBlocked:\n"
+            "        seen.append('refused')\n"
+            "def interrupted(*args):\n"
+            "    core._record_ip_name = record\n"
+            "    signal.raise_signal(signal.SIGINT)\n"
+            "    return record(*args)\n"
+            "signal.signal(signal.SIGINT, handler)\n"
+            "tethered.activate(allow=['localhost:80'], allow_localhost=False)\n"
+            "core._record_ip_name = interrupted\n"
+            "core._handle_getaddrinfo(core._config, (), ('localhost', 80, 0, 0, 0))\n"
+            "print(seen)\n"
+        )
+        done = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True, timeout=60, check=False
+        )
+        assert done.stdout.strip() == "['refused']", done.stderr
+
+
+class _TimeLimit(TimeoutError):
+    """What a signal handler raises when a piece of work has run for too long.
+
+    An ``OSError`` too, as the ``TimeoutError`` of many a time limit is.
+    """
+
+
+def _over(*args: object, **kwargs: object) -> None:
+    raise _TimeLimit
+
+
+class _Handlers:
+    """The forms in which a function becomes a signal handler."""
+
+    @staticmethod
+    def function(signum, frame):
+        raise _TimeLimit
+
+    def method(self, signum, frame):
+        raise _TimeLimit
+
+    def __call__(self, signum, frame):
+        raise _TimeLimit
+
+    @staticmethod
+    def that_ignores_its_arguments(*_):
+        raise _TimeLimit
+
+    @staticmethod
+    def that_calls_another(signum, frame):
+        _over()
+
+    @staticmethod
+    def with_options(who, signum, frame, *, seconds):
+        raise _TimeLimit
+
+    @staticmethod
+    def that_drops_the_frame(signum, frame):
+        del frame
+        raise _TimeLimit
+
+
+def _wrapped(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        return fn(*args, **kwargs)
+
+    return wrapper
+
+
+_HANDLERS = {
+    "function": _Handlers.function,
+    "method": _Handlers().method,
+    "callable object": _Handlers(),
+    "lambda": lambda signum, frame: _over(),
+    "ignores its arguments": _Handlers.that_ignores_its_arguments,
+    "calls another": _Handlers.that_calls_another,
+    "partial": functools.partial(_Handlers.with_options, "worker", seconds=3),
+    "decorated": _wrapped(_Handlers.function),
+    "decorated, ignores its arguments": _wrapped(_Handlers.that_ignores_its_arguments),
+}
+
+
+@contextlib.contextmanager
+def _handled_by(handler):
+    previous = signal.signal(signal.SIGINT, handler)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
+def _signal_arrives(*args: object, **kwargs: object) -> None:
+    signal.raise_signal(signal.SIGINT)
+
+
+class _Arriving:
+    """Python code of an application that a check runs, interrupted wherever it is entered."""
+
+    __index__ = __fspath__ = items = keys = partition = _signal_arrives
+
+
+@pytest.mark.skipif(
+    threading.current_thread() is not threading.main_thread(),
+    reason="only the main thread handles signals",
+)
+class TestSignalDuringACheck:
+    """What a signal handler raises is no error of the code it interrupts.
+
+    A policy check that raises counts as "allowed" (or as "not allowed"), and
+    what an ``on_blocked`` callback raises is passed over.  A worker's time
+    limit that arrived there was taken for such an error: the connection went
+    ahead, and the task never learned that its time was up.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _handler(self):
+        with _handled_by(_Handlers.function):
+            yield
+
+    @pytest.fixture(params=TestErrorsInThePolicyCheck.CALLS)
+    def make(self, request, no_dns):
+        args, _ = TestErrorsInThePolicyCheck.CALLS[request.param]
+        return functools.partial(_audit_hook, request.param, args)
+
+    LAYERS = pytest.mark.parametrize("layer", [tethered.activate, tethered.scope])
+    MODES = pytest.mark.parametrize("mode", ["fail_closed", "log_only", None])
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _in_force(layer, mode, **options):
+        if mode is not None:
+            options[mode] = True
+        with contextlib.ExitStack() as stack:
+            entered = layer(**options)
+            if entered is not None:
+                stack.enter_context(entered)
+            yield
+
+    @LAYERS
+    @MODES
+    def test_in_a_policy_check(self, layer, mode, make, monkeypatch, caplog):
+        """Neither let through nor refused, and not logged as an error of the check."""
+        with self._in_force(layer, mode, allow=["*.example.com"]):
+            monkeypatch.setattr(AllowPolicy, "is_allowed", _signal_arrives)
+            with caplog.at_level(logging.DEBUG, logger="tethered"), pytest.raises(_TimeLimit):
+                make()
+        assert "error checking" not in caplog.text
+
+    @LAYERS
+    @MODES
+    def test_in_a_callback(self, layer, mode, make):
+        """An enforcing policy raised ``EgressBlocked`` in its place, a log-only one nothing."""
+        with (
+            self._in_force(layer, mode, allow=[], on_blocked=_signal_arrives),
+            pytest.raises(_TimeLimit),
+        ):
+            make()
+
+    def test_in_a_callback_for_a_host_that_cannot_be_read(self, no_dns):
+        tethered.activate(allow=[], on_blocked=_signal_arrives)
+        with pytest.raises(_TimeLimit):
+            _audit_hook("socket.getaddrinfo", (b"\xff", 443, 0, 0, 0))
+
+    @LAYERS
+    def test_the_callbacks_own_error_is_still_passed_over(self, layer, make, caplog):
+        with (
+            caplog.at_level(logging.DEBUG, logger="tethered"),
+            self._in_force(layer, None, allow=[], on_blocked=_over),
+            pytest.raises(tethered.EgressBlocked),
+        ):
+            make()
+        assert "on_blocked callback raised for " in caplog.text
+
+    def test_in_the_search_for_another_name(self, monkeypatch):
+        monkeypatch.setattr(AllowPolicy, "is_allowed", _signal_arrives)
+        with pytest.raises(_TimeLimit):
+            _core._may_allow(AllowPolicy([]), "db.example.com", 5432)
+
+    def test_in_the_port_of_an_address(self):
+        with pytest.raises(_TimeLimit):
+            _extract_host_port(("db.example.com", _Arriving()))
+
+    def test_in_the_check_for_socketpairs_own_connect(self, monkeypatch):
+        monkeypatch.setattr(_core, "_canonical_ip", _signal_arrives)
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            frame = types.SimpleNamespace(
+                f_code=_core._SOCKETPAIR_FALLBACK_CODE, f_locals={"lsock": listener}
+            )
+            fake_sys = types.SimpleNamespace(_getframe=lambda depth: frame)
+            monkeypatch.setattr(_core, "sys", fake_sys)
+            with pytest.raises(_TimeLimit):
+                _core._is_own_socketpair_connect("socket.connect", "127.0.0.1", 80)
+
+    def test_in_the_questions_about_other_modules(self, monkeypatch):
+        with monkeypatch.context() as patch:
+            patch.setattr(asyncio, "_get_running_loop", _signal_arrives)
+            with pytest.raises(_TimeLimit):
+                _core._proactor_loop_running()
+        with monkeypatch.context() as patch:
+            patch.setattr(importlib.util, "find_spec", _signal_arrives)
+            with pytest.raises(_TimeLimit):
+                _core._is_installed("uvloop")
+        with monkeypatch.context() as patch:
+            patch.setattr(platform, "platform", _signal_arrives)
+            with pytest.raises(_TimeLimit):
+                _core._warm_platform_cache()
+
+    def test_in_the_environment_of_a_launch(self, monkeypatch):
+        with pytest.raises(_TimeLimit):
+            _core._env_text(_Launch())
+        with pytest.raises(_TimeLimit):
+            _core._snapshot_env([_Arriving()])
+        with pytest.raises(_TimeLimit):
+            _core._snapshot_env(_Arriving())
+        with pytest.raises(_TimeLimit):  # (its items() fails by itself)
+            _core._snapshot_env(types.SimpleNamespace(items=_over, keys=_signal_arrives))
+        guardian = types.SimpleNamespace(is_active=lambda: True, process_policy_env=_signal_arrives)
+        monkeypatch.setattr(_core, "_c_guardian", guardian)
+        with pytest.raises(_TimeLimit):
+            _core._process_env_differs("{}")
+
+    @pytest.mark.skipif(sys.version_info >= (3, 13), reason="nothing is called there from 3.13")
+    def test_in_the_write_of_a_launchs_environment(self, monkeypatch):
+        monkeypatch.setattr(ctypes, "py_object", _signal_arrives)
+        with pytest.raises(_TimeLimit):
+            _core._inject_scope_env(types.SimpleNamespace(f_locals={}), {})
+
+    def test_in_the_checks_of_the_startup_hook(self, monkeypatch, tmp_path):
+        """A ``TimeoutError`` is an ``OSError``: a guarded operation went ahead."""
+        hook = tmp_path / "tethered.pth"
+        hook.touch()
+        elsewhere = tmp_path / "elsewhere"  # (a path of another text: directories are compared)
+        elsewhere.mkdir()
+        with monkeypatch.context() as patch:
+            patch.setattr(os.path, "samestat", _signal_arrives)
+            with pytest.raises(_TimeLimit):
+                _core._path_matches_pth(
+                    str(elsewhere / "tethered.pth"), _core._normalize_path(str(hook))
+                )
+        monkeypatch.setattr(_core, "open", _signal_arrives, raising=False)
+        with pytest.raises(_TimeLimit):
+            _core._is_bootstrap_file(str(hook))
+
+    # ── How it is recognised ──
+
+    @staticmethod
+    def _passes_it_on(handler) -> bool:
+        with _handled_by(handler), tethered.scope(allow=[], on_blocked=_signal_arrives):
+            try:
+                _audit_hook("socket.connect", (None, ("203.0.113.7", 5432)))
+            except _TimeLimit:
+                return True
+            except tethered.EgressBlocked:
+                return False
+
+    @pytest.mark.parametrize("form", _HANDLERS)
+    def test_every_form_of_a_handler(self, form):
+        assert self._passes_it_on(_HANDLERS[form])
+
+    def test_not_one_that_dropped_the_frame(self):
+        """What it can be told by is gone; the outcome is that of an error of the callback."""
+        assert not self._passes_it_on(_Handlers.that_drops_the_frame)
+
+    @pytest.mark.parametrize(
+        "callback",
+        [
+            pytest.param(lambda host, port: _over(sys._getframe()), id="a-frame"),
+            pytest.param(lambda host, port: _over(2, sys._getframe(1)), id="another-frame"),
+            pytest.param(lambda host, port: _over(sys._getframe(), 2), id="the-other-way-round"),
+            pytest.param(lambda host, port: _over(True, sys._getframe()), id="a-flag"),
+            pytest.param(lambda *args: _rebinds_its_arguments(), id="arguments-rebound"),
+        ],
+    )
+    def test_not_an_error_of_a_function_that_is_handed_something_similar(self, callback):
+        with tethered.scope(allow=[], on_blocked=callback), pytest.raises(tethered.EgressBlocked):
+            _audit_hook("socket.connect", (None, ("203.0.113.7", 5432)))
+
+
+def _rebinds_its_arguments(*args) -> None:
+    args = 5  # noqa: F841 — read by nobody but tethered
+    raise _TimeLimit
+
+
+class _Launch(os.PathLike):
+    __fspath__ = _signal_arrives
+
+
+class TestNamesDroppedByASignalHandler:
+    """What a handler looks up can evict the very entry that its thread is about to touch."""
+
+    ADDRESS, NAME = "203.0.113.7", "db.example.com"
+
+    @staticmethod
+    def _drop_all() -> None:
+        _ip_to_hostname.clear()
+        _core._allowed_hostnames.clear()
+
+    @pytest.mark.parametrize("event", ["socket.connect", "socket.getaddrinfo"])
+    @pytest.mark.parametrize("full", [False, True], ids=["room-left", "full"])
+    def test_at_every_point_of_a_check(self, event, full, fake_dns, monkeypatch):
+        """This raised ``KeyError`` out of the application's call."""
+        if full:  # one entry has to go for each that comes
+            monkeypatch.setattr(_core, "_IP_MAP_MAX_SIZE", 1)
+            monkeypatch.setattr(_core, "_ALLOWED_HOSTNAMES_MAX_SIZE", 1)
+        fake_dns.table[self.NAME] = [self.ADDRESS]
+        tethered.activate(allow=[self.NAME])
+        args = {
+            "socket.connect": (None, (self.ADDRESS, 5432)),
+            "socket.getaddrinfo": (self.NAME, 5432, 0, 0, 0),
+        }[event]
+        outcomes = set()
+        for n in itertools.count():
+            known = (self.ADDRESS, self.NAME)
+            if full and event == "socket.getaddrinfo":
+                known = ("203.0.113.8", "other.example.com")
+            _ip_to_hostname[known[0]] = (self.NAME,)
+            _core._allowed_hostnames[known[1]] = None
+            with _AtCheckPoint(n, self._drop_all) as point:
+                try:
+                    _audit_hook(event, args)
+                    outcomes.add("allowed")
+                except tethered.EgressBlocked:  # its name was gone when it was asked for
+                    outcomes.add("refused")
+            if point.where is None:
+                break
+        assert "allowed" in outcomes
+        assert n > 10
+
+
+class _ConnectingHandler(logging.Handler):
+    """A log handler that sends each record to a loopback port, as one for a log server does."""
+
+    def __init__(self, port: int) -> None:
+        super().__init__(logging.WARNING)
+        self.port = port
+        self.records: list[logging.LogRecord] = []
+        self.attempts: list[str] = []
+        self.contexts: list[contextvars.Context] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+        self.contexts.append(contextvars.copy_context())
+        self.attempts.append(_attempt(self.port))
+
+    @property
+    def lines(self) -> list[str]:
+        return [record.getMessage() for record in self.records]
+
+
+class TestLogHandlerThatConnects:
+    """A handler of the ``tethered`` logger whose own connection the policy does not allow.
+
+    Each refusal is logged, which calls the handler, whose connection is
+    refused ...: this went on up to the recursion limit.  What a line of
+    tethered's brings about is still refused and still handed to
+    ``on_blocked``, but not logged.
+    """
+
+    @pytest.fixture
+    def handler(self, tcp_listener):
+        handler = _ConnectingHandler(tcp_listener)
+        target = logging.getLogger("tethered")
+        target.addHandler(handler)
+        yield handler
+        target.removeHandler(handler)
+
+    @pytest.mark.parametrize("layer", ["global", "scope"])
+    @pytest.mark.parametrize("log_only", [False, True], ids=["enforcing", "log-only"])
+    def test_one_refusal_is_one_line_and_one_connection(self, layer, log_only, handler):
+        blocked = []
+        options = {
+            "allow": ["*.example.com"],
+            "allow_localhost": False,
+            "log_only": log_only,
+            "on_blocked": lambda host, port: blocked.append((host, port)),
+        }
+        with contextlib.ExitStack() as stack:
+            if layer == "global":
+                tethered.activate(**options)
+            else:
+                stack.enter_context(tethered.scope(**options))
+            for count in (1, 2):
+                if log_only:
+                    _audit_hook("socket.connect", (None, ("203.0.113.9", 443)))
+                else:
+                    with pytest.raises(tethered.EgressBlocked):
+                        _audit_hook("socket.connect", (None, ("203.0.113.9", 443)))
+                assert len(handler.records) == count
+                assert "203.0.113.9" in handler.lines[-1]
+                assert handler.attempts == ["connected" if log_only else "refused"] * count
+        # (The line comes before the callback, and the handler runs in the line.)
+        assert blocked == [("127.0.0.1", handler.port), ("203.0.113.9", 443)] * 2
+
+    @pytest.mark.parametrize("lock", ["unlocked", "locked"])
+    def test_the_line_of_a_lookup_exempts_nothing(self, lock, handler, caplog, capfd):
+        """A debug line about tethered's own lookup used to be written with the exemption on."""
+        options = {}
+        if lock == "locked":
+            if _core._c_guardian is None:
+                pytest.skip("C guardian extension not available")
+            options = {"locked": True, "lock_token": object()}
+        tethered.activate(allow=["*.example.com"], allow_localhost=False, **options)
+        handler.setLevel(logging.DEBUG)
+        caplog.set_level(logging.DEBUG, logger="tethered")
+        # No resolver takes this name: the lookup fails, and says so.
+        _audit_hook("socket.getaddrinfo", (f"{'x' * 64}.example.com", 443, 0, 0, 0))
+        assert len(handler.records) == 1
+        assert handler.lines[0].startswith("tethered: lookup of xxx")
+        assert handler.attempts == ["refused"]
+        assert handler.contexts[0].run(_attempt, handler.port) == "refused"
+        assert "TAMPER DETECTED" not in capfd.readouterr().err
+
+    def test_a_task_the_handler_creates_is_logged_normally(self, handler):
+        """Its context is a copy made during the call; what it does comes after it."""
+        tethered.activate(allow=["*.example.com"], allow_localhost=False)
+        assert _attempt(handler.port) == "refused"
+        assert len(handler.records) == 1
+        assert handler.contexts[0].run(_attempt, handler.port) == "refused"
+        assert len(handler.records) == 2
+
+    def test_another_thread_is_logged_meanwhile(self, handler):
+        tethered.activate(allow=["*.example.com"], allow_localhost=False)
+        other_lines = []
+
+        class Slow(logging.Handler):
+            def handle(self, record):  # (without the lock: it serves both threads at once)
+                if threading.current_thread() is thread:
+                    other_lines.append(record)
+                elif not other_lines:
+                    thread.start()
+                    thread.join(30)
+
+        thread = threading.Thread(target=_attempt, args=(handler.port,))
+        target = logging.getLogger("tethered")
+        target.removeHandler(handler)
+        slow = Slow()
+        target.addHandler(slow)
+        try:
+            assert _attempt(handler.port) == "refused"
+        finally:
+            target.removeHandler(slow)
+        assert len(other_lines) == 1
+
+    def test_what_is_said_once_is_said_here_too(self, handler, monkeypatch):
+        """Left out, it would never be said: the flag is clear by then."""
+        monkeypatch.setattr(_core, "_unnamed_address_hint_pending", True)
+        tethered.activate(allow=["*.example.com"], allow_localhost=False)
+        with pytest.raises(tethered.EgressBlocked):
+            socket.getaddrinfo("forbidden.test", 443)
+        # The first line is about the lookup, the handler's connection is the
+        # first refused address, and the hint is about that one.
+        assert handler.lines[0] == "tethered: blocked getaddrinfo for forbidden.test"
+        assert handler.lines[1].startswith("tethered: no hostname is known for the refused")
+        assert len(handler.records) == 2
+        assert _core._unnamed_address_hint_pending is False
+
+    def test_the_mark_goes_when_the_handler_raises(self, handler, monkeypatch):
+        tethered.activate(allow=["*.example.com"], allow_localhost=False)
+
+        def emit(record):
+            raise _ErrorInTheCheck
+
+        monkeypatch.setattr(handler, "emit", emit)
+        with pytest.raises(_ErrorInTheCheck):
+            _attempt(handler.port)
+        monkeypatch.undo()
+        assert _attempt(handler.port) == "refused"
+        assert len(handler.records) == 1
+
+    def test_a_line_from_inside_a_line_is_left_out(self):
+        """The rule itself, without a connection: whatever a handler makes tethered log."""
+        seen = []
+
+        class Nested(logging.Handler):
+            def emit(self, record):
+                seen.append(record.getMessage())
+                _core.logger.warning("inner")
+                if record.getMessage() != "said once":
+                    _core.logger.warning("said once", once=True)
+
+        handler = Nested()
+        logging.getLogger("tethered").addHandler(handler)
+        try:
+            _core.logger.warning("outer")
+            _core.logger.warning("next")
+        finally:
+            logging.getLogger("tethered").removeHandler(handler)
+        assert seen == ["outer", "said once", "next", "said once"]
+
+    def test_a_record_names_the_function_that_logs(self, tcp_listener, caplog, monkeypatch):
+        """Not the wrapper that every line of tethered's goes through."""
+        monkeypatch.setattr(_core, "_unnamed_address_hint_pending", True)
+        tethered.activate(allow=["*.example.com"], allow_localhost=False)
+        caplog.set_level(logging.DEBUG, logger="tethered")
+        _audit_hook("socket.getaddrinfo", (f"{'x' * 64}.example.com", 443, 0, 0, 0))
+        _core._allowed_hostnames.clear()
+        assert _attempt(tcp_listener) == "refused"
+        assert [(record.levelno, record.funcName) for record in caplog.records] == [
+            (logging.DEBUG, "_lookup_addresses"),
+            (logging.WARNING, "_handle_connect"),
+            (logging.WARNING, "_hint_at_unnamed_address"),
+        ]
+        assert {record.filename for record in caplog.records} == {"_core.py"}
+
+
+class _Deferred:
+    """A handler of the ``tethered`` logger that gets its records later, in another thread.
+
+    ``logging``'s own way to that: a ``QueueHandler`` on the logger and a
+    ``QueueListener`` that hands what it finds to ``handler``.  ``drain()``
+    returns once the listener has dealt with every record, those included
+    that dealing with a record put there; where these have no end, the
+    listener stops handing them on after ``LIMIT``.
+    """
+
+    LIMIT = 10
+
+    def __init__(self, handler: logging.Handler) -> None:
+        self.handled: list[logging.LogRecord] = []
+        self._queue: queue.Queue = queue.Queue()
+        self._on_logger = logging.handlers.QueueHandler(self._queue)
+        self._listener = logging.handlers.QueueListener(self._queue, handler)
+        deal_with = self._listener.handle
+
+        def count(record):
+            self.handled.append(record)
+            if len(self.handled) <= self.LIMIT:
+                deal_with(record)
+
+        self._listener.handle = count  # type: ignore[method-assign]
+
+    def __enter__(self) -> _Deferred:
+        logging.getLogger("tethered").addHandler(self._on_logger)
+        self._listener.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        logging.getLogger("tethered").removeHandler(self._on_logger)
+        self._listener.stop()
+
+    def drain(self) -> list[str]:
+        """The messages dealt with since the last call."""
+        self._queue.join()
+        messages = [record.getMessage() for record in self.handled]
+        self.handled.clear()
+        return messages
+
+
+class TestLogHandlerThatConnectsLater:
+    """The same as above for a handler that works outside the log call, in a thread of its own.
+
+    Nothing in its context says that it is at work on a line of tethered's.
+    Each refusal of its connection was logged, queued and sent by another
+    connection, without end: some ten thousand records in a second.
+    """
+
+    REFUSED = ("203.0.113.9", 443)
+
+    def _refuse_one(self, log_only=False):
+        if log_only:
+            _audit_hook("socket.connect", (None, self.REFUSED))
+        else:
+            with pytest.raises(tethered.EgressBlocked):
+                _audit_hook("socket.connect", (None, self.REFUSED))
+
+    @pytest.mark.parametrize("log_only", [False, True], ids=["enforcing", "log-only"])
+    @pytest.mark.parametrize("lock", ["unlocked", "locked"])
+    def test_one_refusal_is_one_record(self, log_only, lock, tcp_listener):
+        options = {}
+        if lock == "locked":
+            if _core._c_guardian is None:
+                pytest.skip("C guardian extension not available")
+            options = {"locked": True, "lock_token": object()}
+        blocked = []
+        tethered.activate(
+            allow=["*.example.com"],
+            allow_localhost=False,
+            log_only=log_only,
+            on_blocked=lambda host, port: blocked.append((host, port)),
+            **options,
+        )
+        handler = _ConnectingHandler(tcp_listener)
+        with _Deferred(handler) as deferred:
+            for _ in range(2):
+                self._refuse_one(log_only)
+                (message,) = deferred.drain()
+                assert "203.0.113.9" in message
+        # Still refused, and still handed to the callback.
+        assert handler.attempts == ["connected" if log_only else "refused"] * 2
+        assert sorted(blocked) == sorted([self.REFUSED, ("127.0.0.1", tcp_listener)] * 2)
+
+    @pytest.mark.parametrize(
+        "make",
+        [
+            lambda port: logging.handlers.SocketHandler("127.0.0.1", port),
+            lambda port: logging.handlers.HTTPHandler(f"127.0.0.1:{port}", "/log"),
+            lambda port: logging.handlers.SysLogHandler(("127.0.0.1", port)),
+        ],
+        ids=["SocketHandler", "HTTPHandler", "SysLogHandler"],
+    )
+    def test_the_handlers_of_the_standard_library(self, make, tcp_listener, monkeypatch):
+        monkeypatch.setattr(logging, "raiseExceptions", False)  # (they print what they meet)
+        tethered.activate(allow=["*.example.com"], allow_localhost=False)
+        handler = make(tcp_listener)
+        try:
+            with _Deferred(handler) as deferred:
+                self._refuse_one()
+                assert len(deferred.drain()) == 1
+        finally:
+            handler.close()
+
+    def test_a_scope_that_the_thread_carries(self, tcp_listener):
+        handler = _ConnectingHandler(tcp_listener)
+        inner = handler.emit
+
+        def emit(record):
+            with tethered.scope(allow=["*.example.com"], allow_localhost=False):
+                inner(record)
+
+        handler.emit = emit
+        with _Deferred(handler) as deferred:
+            with tethered.scope(allow=["*.example.com"]):
+                self._refuse_one()
+            assert len(deferred.drain()) == 1
+        assert handler.attempts == ["refused"]
+
+    def test_a_handler_that_adds_to_handle(self, tcp_listener):
+        """As Sentry's and others do, before they call the method of ``logging.Handler``."""
+
+        class Adding(_ConnectingHandler):
+            def handle(self, record):
+                return super().handle(record)
+
+        tethered.activate(allow=["*.example.com"], allow_localhost=False)
+        with _Deferred(Adding(tcp_listener)) as deferred:
+            self._refuse_one()
+            assert len(deferred.drain()) == 1
+
+    def test_a_filter_that_connects(self, tcp_listener):
+        tethered.activate(allow=["*.example.com"], allow_localhost=False)
+        handler = _ConnectingHandler(tcp_listener)
+        handler.addFilter(lambda record: _attempt(tcp_listener) == "refused")
+        with _Deferred(handler) as deferred:
+            self._refuse_one()
+            assert len(deferred.drain()) == 1
+
+    def test_a_buffer_that_is_emptied_later(self, tcp_listener):
+        """A line logged meanwhile would join the buffer that is being gone through."""
+
+        class Capped(_ConnectingHandler):
+            def emit(self, record):
+                assert len(self.records) < _Deferred.LIMIT
+                super().emit(record)
+
+        tethered.activate(allow=["*.example.com"], allow_localhost=False)
+        handler = Capped(tcp_listener)
+        # (Nothing it is given makes it empty its buffer by itself.)
+        buffer = logging.handlers.MemoryHandler(1000, logging.CRITICAL, handler)
+        target = logging.getLogger("tethered")
+        target.addHandler(buffer)
+        try:
+            self._refuse_one()
+            assert len(buffer.buffer) == 1
+            buffer.flush()
+            assert handler.attempts == ["refused"]
+            assert buffer.buffer == []
+        finally:
+            target.removeHandler(buffer)
+            buffer.close()
+
+    def test_the_line_of_an_application_exempts_nothing(self, tcp_listener, caplog):
+        """The refusal of its own connection is logged, once: that line causes no other."""
+        tethered.activate(allow=["*.example.com"], allow_localhost=False)
+        handler = _ConnectingHandler(tcp_listener)
+        with _Deferred(handler) as deferred:
+            record = logging.LogRecord("shop", logging.ERROR, __file__, 1, "sold out", (), None)
+            handler.handle(record)
+            assert f"blocked connect to 127.0.0.1:{tcp_listener}" in caplog.text
+            assert len(deferred.drain()) == 1
+        assert [r.name for r in handler.records] == ["shop", "tethered"]
+
+    def test_another_thread_is_logged_meanwhile(self, tcp_listener):
+        """What counts is the stack of the thread that is refused, not the state of a handler."""
+        tethered.activate(allow=["*.example.com"], allow_localhost=False)
+        working, go_on = threading.Event(), threading.Event()
+
+        class Slow(logging.Handler):
+            def emit(self, record):
+                working.set()
+                go_on.wait(30)
+
+        with _Deferred(Slow()) as deferred:
+            self._refuse_one()
+            assert working.wait(30)
+            self._refuse_one()
+            go_on.set()
+            assert len(deferred.drain()) == 2
+
+    def test_what_is_said_once_is_said_here_too(self, tcp_listener, monkeypatch):
+        tethered.activate(allow=["*.example.com"], allow_localhost=False)
+        with _Deferred(_ConnectingHandler(tcp_listener)) as deferred:
+            monkeypatch.setattr(_core, "_unnamed_address_hint_pending", True)
+            with pytest.raises(tethered.EgressBlocked):
+                socket.getaddrinfo("forbidden.test", 443)
+            first, second = deferred.drain()
+        assert first == "tethered: blocked getaddrinfo for forbidden.test"
+        assert second.startswith("tethered: no hostname is known for the refused")
+
+    def test_a_function_of_that_name_is_no_handler(self, caplog):
+        """The frame is known by its code, and has to hold a record of the logger's."""
+
+        def handle(record):
+            _core.logger.warning("inner")
+
+        def handled(record):
+            handler = logging.Handler()
+            handler.emit = lambda _record: _core.logger.warning("inner")
+            handler.handle(record)
+
+        ours = logging.LogRecord("tethered", logging.ERROR, __file__, 1, "ours", (), None)
+        handle(ours)
+        assert caplog.messages == ["inner"]
+        handled(types.SimpleNamespace(name="tethered"))
+        assert caplog.messages == ["inner"] * 2
+        handled(ours)
+        assert caplog.messages == ["inner"] * 2
 
 
 class TestSelfIntrospectionExemption:
@@ -3096,8 +4929,8 @@ class TestConcurrency:
 
         assert not errors, f"Thread errors: {errors}"
 
-    def test_reentrancy_guard_per_thread(self):
-        """Each thread should have its own reentrancy guard."""
+    def test_every_thread_is_enforced(self):
+        """At the same time: no thread's lookup exempts another's."""
         tethered.activate(allow=["*.example.com"])
         results: list[bool] = []
 
@@ -3684,6 +5517,202 @@ class TestScopeDecorator:
         assert len(_scopes.get()) == 0
 
 
+async def _look_up(host: str = "evil.test") -> list[str]:
+    """Look ``host`` up in the coroutine's own context; return the scopes that held."""
+    await asyncio.sleep(0)
+    if host != "evil.test":
+        return _labels()
+    socket.getaddrinfo(host, 80)
+    raise AssertionError("not refused")  # pragma: no cover
+
+
+def _logged(fn):
+    """An ordinary decorator: ``functools.wraps`` around a plain function."""
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        return fn(*args, **kwargs)
+
+    return wrapper
+
+
+class _AsyncCallable:
+    """An object whose call is a coroutine function; the object itself is not one."""
+
+    async def __call__(self, host: str = "evil.test") -> list[str]:
+        return await _look_up(host)
+
+
+class _Client:
+    def fetch(self, host: str = "evil.test"):
+        return _look_up(host)
+
+
+# Ordinary callables, as inspect.iscoroutinefunction() sees them, that return
+# a coroutine.
+_RETURN_A_COROUTINE = [
+    pytest.param(_logged(_look_up), id="under-another-decorator"),
+    pytest.param(_AsyncCallable(), id="async-call-method"),
+    pytest.param(functools.partial(_AsyncCallable()), id="partial"),
+    pytest.param(lambda host="evil.test": _look_up(host), id="lambda"),
+    pytest.param(_Client().fetch, id="plain-method"),
+]
+
+
+class TestScopeDecoratorCoversAReturnedCoroutine:
+    """A decorated callable may return a coroutine without being a coroutine function.
+
+    Its call only creates the coroutine, and the scope used to end with that
+    call: the body ran later without it, and nothing said so.  The scope now
+    goes with the coroutine.
+    """
+
+    @pytest.mark.parametrize("fn", _RETURN_A_COROUTINE)
+    def test_the_body_runs_inside_the_scope(self, fn):
+        assert not inspect.iscoroutinefunction(fn)
+        decorated = tethered.scope(allow=["*.example.com"], label="DECORATED")(fn)
+        with pytest.raises(tethered.EgressBlocked) as exc_info:
+            asyncio.run(decorated())
+        assert exc_info.value.scope_label == "DECORATED"
+        assert asyncio.run(decorated("api.example.com")) == ["DECORATED"]
+        assert _labels() == []
+        assert len(_core._active_scopes) == 0
+
+    def test_a_coroutine_function_is_entered_once(self):
+        """One that shows itself as such is covered as it always was, by one entry."""
+        decorated = tethered.scope(allow=[], label="DECORATED")(_look_up)
+        assert inspect.iscoroutinefunction(decorated)
+        assert asyncio.run(decorated("api.example.com")) == ["DECORATED"]
+
+    def test_the_scope_holds_in_the_call_and_in_the_run_and_not_between(self):
+        seen: list[tuple[str, list[str]]] = []
+
+        async def body() -> str:
+            seen.append(("body", _labels()))
+            await asyncio.sleep(0)
+            seen.append(("after a switch", _labels()))
+            return "result"
+
+        @tethered.scope(allow=[], label="DECORATED")
+        def start():
+            seen.append(("call", _labels()))
+            return body()
+
+        async def main() -> str:
+            pending = start()
+            seen.append(("between", _labels()))
+            result = await pending
+            seen.append(("after", _labels()))
+            return result
+
+        assert asyncio.run(main()) == "result"
+        assert seen == [
+            ("call", ["DECORATED"]),
+            ("between", []),
+            ("body", ["DECORATED"]),
+            ("after a switch", ["DECORATED"]),
+            ("after", []),
+        ]
+        assert len(_core._active_scopes) == 0
+
+    def test_two_runs_at_once_do_not_disturb_each_other(self):
+        first = tethered.scope(allow=[], label="FIRST")(lambda: _look_up("a.example.com"))
+        second = tethered.scope(allow=[], label="SECOND")(lambda: _look_up("b.example.com"))
+
+        async def main():
+            return await asyncio.gather(first(), second(), first())
+
+        assert asyncio.run(main()) == [["FIRST"], ["SECOND"], ["FIRST"]]
+        assert len(_core._active_scopes) == 0
+
+    def test_an_exception_comes_through_and_the_scope_ends(self):
+        async def fails():
+            raise ValueError("from the body")
+
+        async def main() -> list[str]:
+            with pytest.raises(ValueError, match="from the body"):
+                await tethered.scope(allow=[])(lambda: fails())()
+            return _labels()
+
+        assert asyncio.run(main()) == []
+        assert len(_core._active_scopes) == 0
+
+    def test_the_coroutine_keeps_its_name(self):
+        """asyncio's debug output, tracebacks and Python's own warnings go by it."""
+        covered = tethered.scope(allow=[])(_logged(_look_up))()
+        assert inspect.iscoroutine(covered)
+        assert covered.__name__ == "_look_up"
+        assert covered.__qualname__ == "_look_up"
+        covered.close()
+
+    def test_introspection_is_what_it_was(self):
+        def fetch(host: str, port: int = 443) -> object:
+            """Fetch."""
+            return _look_up(host)
+
+        decorated = tethered.scope(allow=[])(fetch)
+        assert not inspect.iscoroutinefunction(decorated)
+        assert decorated.__wrapped__ is fetch
+        assert (decorated.__name__, decorated.__doc__) == ("fetch", "Fetch.")
+        assert inspect.signature(decorated) == inspect.signature(fetch)
+
+    def test_other_return_values_are_handed_on_as_they_are(self):
+        async def agen():
+            yield 1  # pragma: no cover
+
+        @types.coroutine
+        def generator_based():
+            yield 1  # pragma: no cover
+
+        loop = asyncio.new_event_loop()
+        try:
+            for value in (
+                loop.create_future(),
+                agen(),
+                generator_based(),
+                (number for number in range(3)),
+                _look_up,
+                None,
+            ):
+                assert tethered.scope(allow=[])(lambda value=value: value)() is value
+        finally:
+            loop.close()
+
+    @staticmethod
+    def _never_awaited(run) -> list[str]:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            run()
+            gc.collect()
+        return [str(w.message) for w in caught if "never awaited" in str(w.message)]
+
+    def test_a_task_cancelled_before_it_ran_leaves_no_warning(self):
+        """As without the decorator: Python does not warn about a coroutine that was cancelled."""
+
+        async def main() -> None:
+            task = asyncio.ensure_future(tethered.scope(allow=[])(_logged(_look_up))())
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        assert self._never_awaited(lambda: asyncio.run(main())) == []
+        assert len(_core._active_scopes) == 0
+
+    def test_a_coroutine_that_is_dropped_is_warned_about_once(self):
+        decorated = tethered.scope(allow=[])(_logged(_look_up))
+        (message,) = self._never_awaited(lambda: decorated() and None)
+        assert message == "coroutine '_look_up' was never awaited"
+        assert len(_core._active_scopes) == 0
+
+    def test_a_coroutine_closed_in_the_middle_ends_the_scope(self):
+        covered = tethered.scope(allow=[], label="DECORATED")(_logged(_look_up))()
+        covered.send(None)
+        assert _labels() == ["DECORATED"]
+        covered.close()
+        assert _labels() == []
+        assert len(_core._active_scopes) == 0
+
+
 class TestScopeAsync:
     """Test scope() with async contexts."""
 
@@ -3826,7 +5855,7 @@ class TestScopeUnderAsyncio:
                     await writer.wait_closed()
 
         _run_on_selector_loop(main)
-        assert _core._active_scope_count == 0
+        assert len(_core._active_scopes) == 0
 
     def test_scope_alone_blocks_a_host_it_does_not_name(self):
         async def main():
@@ -3935,7 +5964,7 @@ class TestScopeUnderAsyncio:
 
     def test_no_scope_anywhere_keeps_the_immediate_return(self, no_dns):
         _core._install_hook()
-        assert _core._active_scope_count == 0
+        assert len(_core._active_scopes) == 0
         _audit_hook("socket.getaddrinfo", ("api.example.com", 443, 0, 0, 0))
         assert no_dns == []
         assert not _core._allowed_hostnames
@@ -3948,36 +5977,36 @@ class TestScopeUnderAsyncio:
 
 
 class TestActiveScopeCount:
-    """``_active_scope_count`` tracks scope entries across every context."""
+    """``_active_scopes`` holds one item for each scope entry, across every context."""
 
     def test_context_manager_and_nesting(self):
-        assert _core._active_scope_count == 0
+        assert len(_core._active_scopes) == 0
         with tethered.scope(allow=[]):
-            assert _core._active_scope_count == 1
+            assert len(_core._active_scopes) == 1
             with tethered.scope(allow=[]):
-                assert _core._active_scope_count == 2
-            assert _core._active_scope_count == 1
-        assert _core._active_scope_count == 0
+                assert len(_core._active_scopes) == 2
+            assert len(_core._active_scopes) == 1
+        assert len(_core._active_scopes) == 0
 
     def test_exception_in_block(self):
         with pytest.raises(ValueError, match="boom"), tethered.scope(allow=[]):
             raise ValueError("boom")
-        assert _core._active_scope_count == 0
+        assert len(_core._active_scopes) == 0
 
     def test_failed_reentry_is_not_counted(self):
         s = tethered.scope(allow=[])
         with s:
             with pytest.raises(RuntimeError, match="already entered"), s:
                 pass  # pragma: no cover
-            assert _core._active_scope_count == 1
-        assert _core._active_scope_count == 0
+            assert len(_core._active_scopes) == 1
+        assert len(_core._active_scopes) == 0
 
     def test_sync_decorator(self):
         seen: list[int] = []
 
         @tethered.scope(allow=[])
         def guarded(fail: bool) -> None:
-            seen.append(_core._active_scope_count)
+            seen.append(len(_core._active_scopes))
             if fail:
                 raise ValueError("boom")
 
@@ -3985,14 +6014,14 @@ class TestActiveScopeCount:
         with pytest.raises(ValueError, match="boom"):
             guarded(True)
         assert seen == [1, 1]
-        assert _core._active_scope_count == 0
+        assert len(_core._active_scopes) == 0
 
     def test_async_decorator(self):
         seen: list[int] = []
 
         @tethered.scope(allow=[])
         async def guarded(fail: bool) -> None:
-            seen.append(_core._active_scope_count)
+            seen.append(len(_core._active_scopes))
             if fail:
                 raise ValueError("boom")
 
@@ -4000,7 +6029,7 @@ class TestActiveScopeCount:
         with pytest.raises(ValueError, match="boom"):
             asyncio.run(guarded(True))
         assert seen == [1, 1]
-        assert _core._active_scope_count == 0
+        assert len(_core._active_scopes) == 0
 
     def test_scopes_in_other_threads_are_counted(self):
         entered, release = threading.Event(), threading.Event()
@@ -4015,11 +6044,11 @@ class TestActiveScopeCount:
         try:
             assert entered.wait(timeout=10)
             assert _scopes.get() == ()  # not on this thread's stack ...
-            assert _core._active_scope_count == 1  # ... but counted process-wide
+            assert len(_core._active_scopes) == 1  # ... but counted process-wide
         finally:
             release.set()
             worker.join(timeout=10)
-        assert _core._active_scope_count == 0
+        assert len(_core._active_scopes) == 0
 
     def test_concurrent_enter_and_exit_balance(self):
         def churn():
@@ -4032,7 +6061,7 @@ class TestActiveScopeCount:
             worker.start()
         for worker in workers:
             worker.join(timeout=30)
-        assert _core._active_scope_count == 0
+        assert len(_core._active_scopes) == 0
 
     def test_inherited_scopes_are_counted(self):
         _autoactivate._inherit_scopes(
@@ -4043,11 +6072,14 @@ class TestActiveScopeCount:
             ]
         )
         assert len(_scopes.get()) == 2
-        assert _core._active_scope_count == 2
+        assert len(_core._active_scopes) == 2
 
-    def test_never_negative(self):
-        _core._adjust_scope_count(-3)
-        assert _core._active_scope_count == 0
+    def test_an_exit_too_many_is_no_error(self):
+        s = tethered.scope(allow=[])
+        with s:
+            pass
+        s.__exit__(None, None, None)
+        assert len(_core._active_scopes) == 0
 
 
 class _FakeProactorLoop(asyncio.proactor_events.BaseProactorEventLoop):
@@ -4271,6 +6303,21 @@ class TestUvloopWarning:
 
         with caplog.at_level(logging.WARNING, logger="tethered"):
             await decorated()
+        assert len(_uvloop_warnings(caplog)) == 1
+
+    async def test_a_returned_coroutine_warns_when_it_is_awaited(self, monkeypatch, caplog):
+        """uvloop may have come between the call of a decorated function and the run."""
+        monkeypatch.setattr(_core, "_uvloop_warning_pending", True)
+        monkeypatch.delitem(sys.modules, "uvloop", raising=False)
+
+        async def body():
+            pass
+
+        with caplog.at_level(logging.WARNING, logger="tethered"):
+            pending = tethered.scope(allow=[])(lambda: body())()
+            assert _uvloop_warnings(caplog) == []
+            monkeypatch.setitem(sys.modules, "uvloop", types.ModuleType("uvloop"))
+            await pending
         assert len(_uvloop_warnings(caplog)) == 1
 
     def test_a_new_socket_warns_when_uvloop_was_loaded_after_activation(self, monkeypatch, caplog):
@@ -4750,7 +6797,7 @@ class TestScopeExitOutOfOrder:
 
         # ... and GEN does not come back when CALLER's block ends.
         assert _labels() == []
-        assert _core._active_scope_count == 0
+        assert len(_core._active_scopes) == 0
 
     def test_generator_exit_keeps_the_callers_scope_real_socket(self, tcp_listener):
         gen = _scoped_generator("GEN")
@@ -4771,7 +6818,7 @@ class TestScopeExitOutOfOrder:
         assert _labels() == ["GEN"]
         gen.close()
         assert _labels() == []
-        assert _core._active_scope_count == 0
+        assert len(_core._active_scopes) == 0
 
     def test_interleaved_generators(self):
         first, second = _scoped_generator("FIRST"), _scoped_generator("SECOND")
@@ -4782,7 +6829,7 @@ class TestScopeExitOutOfOrder:
         assert _labels() == ["SECOND"]
         second.close()
         assert _labels() == []
-        assert _core._active_scope_count == 0
+        assert len(_core._active_scopes) == 0
 
     def test_in_order_nesting_is_unchanged(self):
         with tethered.scope(allow=[], label="OUTER"):
@@ -4803,7 +6850,7 @@ class TestScopeExitOutOfOrder:
         assert _labels() == ["GEN"]  # the generator is still inside its scope
         gen.close()
         assert _labels() == []
-        assert _core._active_scope_count == 0
+        assert len(_core._active_scopes) == 0
 
     def test_sync_decorator_survives_an_exit_from_under_it(self):
         gen = _scoped_generator("GEN")
@@ -4816,7 +6863,7 @@ class TestScopeExitOutOfOrder:
 
         assert finish() == ["DECORATED"]
         assert _labels() == []
-        assert _core._active_scope_count == 0
+        assert len(_core._active_scopes) == 0
 
     def test_async_decorator_exits_out_of_order(self):
         async def main() -> tuple[list[str], list[str], list[str]]:
@@ -4833,7 +6880,7 @@ class TestScopeExitOutOfOrder:
             return inside, after, _labels()
 
         assert asyncio.run(main()) == (["DECORATED", "GEN"], ["GEN"], [])
-        assert _core._active_scope_count == 0
+        assert len(_core._active_scopes) == 0
 
     def test_recursive_decorated_call_removes_one_entry_per_exit(self):
         depths: list[int] = []
@@ -4848,7 +6895,7 @@ class TestScopeExitOutOfOrder:
         descend(2)
         assert depths == [1, 2, 3]
         assert _labels() == []
-        assert _core._active_scope_count == 0
+        assert len(_core._active_scopes) == 0
 
     def test_exit_in_another_context_warns_and_keeps_the_count_consistent(self, caplog):
         """A scope entered in one context and exited in another has nothing to remove."""
@@ -4856,14 +6903,14 @@ class TestScopeExitOutOfOrder:
         stray = tethered.scope(allow=[], label="STRAY")
         other_context = contextvars.copy_context()
         other_context.run(stray.__enter__)
-        assert _core._active_scope_count == 1
+        assert len(_core._active_scopes) == 1
 
         with outer, caplog.at_level(logging.WARNING, logger="tethered"):
             stray.__exit__(None, None, None)  # this context never entered it
             assert _labels() == ["MINE"]  # nobody else's entry was touched
         assert "STRAY was exited in a context that did not enter it" in caplog.text
         assert _labels() == []
-        assert _core._active_scope_count == 0
+        assert len(_core._active_scopes) == 0
         # The entry stays with the context that holds it.
         assert [sc.label for sc in other_context[_scopes]] == ["STRAY"]
 
@@ -4894,7 +6941,300 @@ class TestScopeExitOutOfOrder:
         for worker in workers:
             worker.join(timeout=30)
         assert leftovers == [[]] * 8
-        assert _core._active_scope_count == 0
+        assert len(_core._active_scopes) == 0
+
+
+class _Interrupt(BaseException):
+    """Stands for what can arrive anywhere, as a ``KeyboardInterrupt`` does."""
+
+
+class _InterruptingHandler(logging.Handler):
+    """A log handler during which the interruption arrives, at the record that holds ``text``."""
+
+    def __init__(self, text: str) -> None:
+        super().__init__(logging.DEBUG)
+        self._text = text
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if self._text in record.getMessage():
+            raise _Interrupt
+
+
+class _AtCheckPoint:
+    """Calls ``action()`` at the ``n``-th point in tethered's core where a signal handler can run.
+
+    CPython runs a handler when a Python function has been entered and when a
+    call of a C function has returned, and that is where it calls a profile
+    function, which can raise there as a handler can.  (A handler can also
+    run at the end of a loop's round; no code tested here has a step to lose
+    there.)  ``where`` says which point it was; it stays ``None`` when there
+    are fewer than ``n``.
+    """
+
+    def __init__(self, n: int, action: Callable[[], object]) -> None:
+        self._left = n
+        self._action = action
+        self.where: str | None = None
+
+    def __enter__(self) -> _AtCheckPoint:
+        self._previous = sys.getprofile()
+        sys.setprofile(self._profile)
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        sys.setprofile(self._previous)
+
+    def _profile(self, frame: types.FrameType, event: str, arg: object) -> None:
+        if frame.f_globals is not vars(_core) or event not in ("call", "c_return"):
+            return
+        if self.where is None and self._left == 0:
+            self.where = f"{event} {frame.f_code.co_name}"
+            self._action()
+        self._left -= 1
+
+
+def _interrupt() -> None:
+    raise _Interrupt
+
+
+@types.coroutine
+def _suspend():
+    yield
+
+
+def _through_a_with() -> Callable[[], None]:
+    scope = tethered.scope(allow=[], label="INTERRUPTED")
+
+    def run() -> None:
+        with scope:
+            pass
+
+    return run
+
+
+def _through_a_function() -> Callable[[], None]:
+    @tethered.scope(allow=[], label="INTERRUPTED")
+    def run() -> None:
+        pass
+
+    return run
+
+
+def _through_a_coroutine() -> Callable[[], None]:
+    @tethered.scope(allow=[], label="INTERRUPTED")
+    async def body() -> None:
+        pass
+
+    def run() -> None:
+        with contextlib.suppress(StopIteration):
+            body().send(None)
+
+    return run
+
+
+_WAYS_THROUGH = [
+    pytest.param(_through_a_with, id="with"),
+    pytest.param(_through_a_function, id="decorated-function"),
+    pytest.param(_through_a_coroutine, id="decorated-coroutine"),
+]
+
+
+class TestScopeInterrupted:
+    """An exception that arrives while a scope is being entered or left leaves no entry behind.
+
+    There was room for one on both ways: a signal handler that raises
+    (Ctrl-C, a worker's time limit), a log handler.  The entry then stayed on
+    the stack of its context, and everything that ran there afterwards was
+    restricted by a scope that no code was in.
+    """
+
+    @pytest.mark.parametrize("step", ["entered", "exited"])
+    @pytest.mark.parametrize("way", _WAYS_THROUGH)
+    def test_by_a_log_handler(self, way, step):
+        handler = _InterruptingHandler(f"{step} INTERRUPTED")
+        logger = logging.getLogger("tethered")
+        level = logger.level
+        logger.addHandler(handler)
+        logger.setLevel(logging.DEBUG)
+        try:
+            with pytest.raises(_Interrupt):
+                way()()
+        finally:
+            logger.removeHandler(handler)
+            logger.setLevel(level)
+        assert _labels() == []
+        assert len(_core._active_scopes) == 0
+
+    @pytest.mark.parametrize("way", _WAYS_THROUGH)
+    def test_at_every_point_of_the_way_in_and_out(self, way):
+        """The one that is left cannot be closed: ``__exit__`` has started and done nothing.
+
+        A scope that stays there restricts, it does not let through.
+        """
+        _core._install_hook()
+        points, left_behind = [], []
+        for n in itertools.count():
+            run = way()
+            with _AtCheckPoint(n, _interrupt) as point, contextlib.suppress(_Interrupt):
+                run()
+            if point.where is None:
+                break
+            points.append(point.where)
+            if _labels():
+                assert _labels() == ["INTERRUPTED"]
+                left_behind.append(point.where)
+            assert len(_core._active_scopes) == len(_labels()), point.where
+            _scopes.set(())
+            _core._active_scopes.clear()
+        assert left_behind == (["call __exit__"] if way is _through_a_with else [])
+        assert set(points) >= {
+            "call _push_scope",
+            "c_return _push_scope",
+            "call _pop_scope",
+            "c_return _pop_scope",
+        }
+
+    def test_the_instance_can_be_entered_again(self):
+        _core._install_hook()
+        scope = tethered.scope(allow=[], label="INTERRUPTED")
+        for n in itertools.count():
+            with _AtCheckPoint(n, _interrupt) as point, contextlib.suppress(_Interrupt):
+                scope.__enter__()
+            if point.where is None:
+                break
+            assert _labels() == [], point.where
+        assert n > 3
+        scope.__exit__(None, None, None)
+        with scope:
+            assert _labels() == ["INTERRUPTED"]
+        assert _labels() == []
+
+    def test_an_inner_call_does_not_remove_the_outer_one(self):
+        """A decorated function that calls itself has pushed one entry for each call."""
+
+        @tethered.scope(allow=[], label="RECURSIVE")
+        def descend(depth: int) -> list[str]:
+            if depth:
+                with point, contextlib.suppress(_Interrupt):
+                    descend(depth - 1)
+            return _labels()
+
+        for n in itertools.count():
+            point = _AtCheckPoint(n, _interrupt)
+            assert descend(1) == ["RECURSIVE"], point.where
+            assert _labels() == []
+            assert len(_core._active_scopes) == 0
+            if point.where is None:
+                break
+        assert n > 6
+
+    def test_the_other_scopes_of_the_context_stay(self):
+        with tethered.scope(allow=[], label="OUTER"):
+            for n in itertools.count():
+                run = _through_a_function()
+                with _AtCheckPoint(n, _interrupt) as point, contextlib.suppress(_Interrupt):
+                    run()
+                assert _labels() == ["OUTER"], point.where
+                assert len(_core._active_scopes) == 1
+                if point.where is None:
+                    break
+        assert _labels() == []
+
+    def test_a_call_that_is_closed_elsewhere_leaves_the_scope_of_another_call(self):
+        """Two calls of a decorated coroutine had pushed the same entry.
+
+        One that is closed in the context of the other (by the garbage
+        collector, by whoever holds it) then took the other's entry away, and
+        the call that was still running went on without its scope.
+        """
+
+        @tethered.scope(allow=[], label="JOB")
+        async def job() -> None:
+            await _suspend()
+
+        abandoned, running = job(), job()
+        contextvars.copy_context().run(abandoned.send, None)
+        context = contextvars.copy_context()
+        context.run(running.send, None)
+        context.run(abandoned.close)
+        assert [entry.label for entry in context[_scopes]] == ["JOB"]
+        context.run(running.close)
+        assert context[_scopes] == ()
+        assert len(_core._active_scopes) == 0
+
+
+class TestScopeInASignalHandler:
+    """A signal handler that enters a scope while its thread is entering or leaving one.
+
+    The count of the scopes was kept behind a lock that is not re-entrant,
+    and so was the installation of the hook: the handler waited for its own
+    thread, for ever.
+    """
+
+    @staticmethod
+    def _finishes(call: Callable[[], None]) -> None:
+        """Run ``call()`` in a thread, so that a deadlock is a failure and not a hang."""
+        errors: list[BaseException] = []
+
+        def run() -> None:
+            try:
+                call()
+            except BaseException as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        thread.join(30)
+        assert not thread.is_alive(), "it waits for a lock that it holds itself"
+        assert errors == []
+
+    @pytest.mark.parametrize("way", _WAYS_THROUGH)
+    def test_at_every_point_of_the_way_in_and_out(self, way):
+        nested: list[list[str]] = []
+
+        def handler() -> None:
+            with tethered.scope(allow=[], label="HANDLER"):
+                nested.append(_labels())
+
+        def enter_and_leave() -> None:
+            for n in itertools.count():
+                run = way()
+                with _AtCheckPoint(n, handler) as point:
+                    run()
+                assert _labels() == [], point.where
+                assert len(_core._active_scopes) == 0, point.where
+                if point.where is None:
+                    break
+
+        self._finishes(enter_and_leave)
+        assert {labels[-1] for labels in nested} == {"HANDLER"}
+        assert ["INTERRUPTED", "HANDLER"] in nested
+
+    def test_while_the_hook_is_being_installed(self, monkeypatch):
+        """Both install it, and it is added once."""
+        added: list[object] = []
+        nested: list[bool] = []
+
+        def audit(event: str, answers: list[bool]) -> None:
+            assert event == _core._HOOK_PROBE_EVENT
+            if added:
+                answers.append(True)
+            elif not nested:
+                nested.append(True)
+                with tethered.scope(allow=[]):
+                    pass
+
+        with monkeypatch.context() as patch:
+            patch.setattr(_core, "_hook_installed", False)
+            patch.setattr(
+                _core,
+                "sys",
+                types.SimpleNamespace(audit=audit, addaudithook=added.append, modules=sys.modules),
+            )
+            self._finishes(_core._install_hook)
+            assert _core._hook_installed is True
+        assert nested == [True]
+        assert added == [_audit_hook]
 
 
 class TestScopeThreading:
@@ -5453,13 +7793,13 @@ class TestScopeLogging:
 
     def test_dead_cidr_warning(self, caplog):
         """Warning logged when a scope CIDR has zero overlap with global."""
-        tethered.activate(allow=["api.stripe.com:443"])
+        tethered.activate(allow=["10.0.0.0/8", "api.stripe.com:443"])
 
         with caplog.at_level(logging.WARNING, logger="tethered"):
-            tethered.scope(allow=["192.168.0.0/16"])
+            tethered.scope(allow=["192.168.0.0/16:5432"])
 
         assert "no overlap with global policy" in caplog.text
-        assert "192.168.0.0/16" in caplog.text
+        assert "192.168.0.0/16:5432" in caplog.text
 
     def test_broad_cidr_warning(self, caplog):
         """Warning logged when a scope CIDR is broader than global."""
@@ -5886,11 +8226,55 @@ class TestScopeOverlapFollowsThePolicyParser:
     @pytest.mark.parametrize("rule", ["localhost", "127.0.0.1", "::1"])
     def test_localhost_rule_without_a_port(self, caplog, rule):
         """The global policy allows localhost on every port, or not at all."""
-        assert self._overlap_warnings(caplog, ["api.stripe.com:443"], [rule]) == []
+        assert self._overlap_warnings(caplog, ["10.0.0.0/8:443"], [rule]) == []
         tethered.deactivate()
         assert self._overlap_warnings(
-            caplog, ["api.stripe.com:443"], [rule], allow_localhost=False
+            caplog, ["10.0.0.0/8:443"], [rule], allow_localhost=False
         ) == [("none", rule)]
+
+    # A layer allows a connection by a name known for the address or by the
+    # address itself, so the global policy can go by one and the scope by the
+    # other.  "It will never match" was logged for connections that were made.
+
+    def test_scope_by_address_under_a_policy_by_name(self, caplog, tcp_listener):
+        rule = f"127.0.0.1:{tcp_listener}"
+        assert self._overlap_warnings(caplog, ["localhost"], [rule], allow_localhost=False) == []
+        socket.getaddrinfo("localhost", tcp_listener, socket.AF_INET)
+        with (
+            tethered.scope(allow=[rule], allow_localhost=False),
+            socket.socket(socket.AF_INET, socket.SOCK_STREAM) as client,
+        ):
+            client.settimeout(5)
+            client.connect(("127.0.0.1", tcp_listener))
+
+    def test_scope_by_name_under_a_policy_by_address(self, caplog, tcp_listener):
+        """The policy knows the name for another port only, and allows the address on this one."""
+        rule = f"localhost:{tcp_listener}"
+        global_allow = ["localhost:1", f"127.0.0.1:{tcp_listener}"]
+        assert self._overlap_warnings(caplog, global_allow, [rule], allow_localhost=False) == []
+        with (
+            tethered.scope(allow=[rule], allow_localhost=False),
+            socket.socket(socket.AF_INET, socket.SOCK_STREAM) as client,
+        ):
+            socket.getaddrinfo("localhost", tcp_listener, socket.AF_INET)
+            client.settimeout(5)
+            client.connect(("127.0.0.1", tcp_listener))
+
+    def test_scope_by_a_name_the_policy_refuses_to_look_up(self, caplog, tcp_listener):
+        """Reported, and true: allowed addresses do not help a name that is never looked up."""
+        rule = f"localhost:{tcp_listener}"
+        warnings = self._overlap_warnings(caplog, ["127.0.0.0/8"], [rule], allow_localhost=False)
+        assert warnings == [("none", rule)]
+        with tethered.scope(allow=[rule], allow_localhost=False):
+            with pytest.raises(tethered.EgressBlocked) as exc_info:
+                socket.getaddrinfo("localhost", tcp_listener, socket.AF_INET)
+            assert exc_info.value.scope_label is None
+            with (
+                socket.socket(socket.AF_INET, socket.SOCK_STREAM) as client,
+                pytest.raises(tethered.EgressBlocked) as exc_info,
+            ):
+                client.connect(("127.0.0.1", tcp_listener))
+            assert exc_info.value.scope_label is not None
 
 
 class TestScopeRestrictionOnly:
@@ -6020,7 +8404,7 @@ class TestScopeDirect:
         with pytest.raises(tethered.EgressBlocked):
             _handle_getaddrinfo(None, (sc,), ("evil.test", 80, 0, 0, 0, 0))
 
-    def test_handle_getaddrinfo_scope_log_only(self):
+    def test_handle_getaddrinfo_scope_log_only(self, no_dns):
         """_handle_getaddrinfo scope with log_only does not raise."""
         policy = AllowPolicy(["*.example.com"])
         sc = _ScopeConfig(policy=policy, log_only=True, label="test-scope")
