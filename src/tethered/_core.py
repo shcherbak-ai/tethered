@@ -3418,12 +3418,14 @@ def _resolve_winapi_launch(args: tuple[Any, ...]) -> tuple[tuple[Any, ...], dict
     is unknown and the launch is treated as inheriting the process
     environment.
 
-    The command line cannot be relied on either.  CPython 3.11 to 3.15 format
-    the event's ``command_line`` argument, a Python object, as a C wide
-    string, so what arrives is a character or two of garbage and not the
-    command line.  Interpreter options such as ``-S`` are therefore not
-    visible on this route: a launch is judged by its executable.  The value
-    is still passed on, so a fixed CPython is picked up without a change here.
+    The command line cannot be relied on everywhere either.  CPython up to
+    3.14.10 and 3.15.2, 3.11 to 3.13 included, formats the event's
+    ``command_line`` argument, a Python object, as a C wide string, so what
+    arrives is a character or two of garbage and not the command line.
+    Interpreter options such as ``-S`` are not visible on this route there:
+    a launch is judged by its executable.  From 3.14.11 and 3.15.3 the event
+    carries the command line, and the value passed on here is judged like
+    the command line of any other launch.
     """
     executable, cmdline, cwd = (*args, None, None, None)[:3]
     env = None
@@ -3494,8 +3496,8 @@ def _describe_launch(event: str, args: tuple[Any, ...], launch_args: tuple[Any, 
         if launch_args[0]:
             return f"{event}({_program_text(launch_args[0])})"
         # No executable given: name the program from the command line, unless
-        # that is unusable.  CPython's _winapi.CreateProcess event does not
-        # deliver the real command line (see _resolve_winapi_launch), so
+        # that is unusable.  Not every CPython's _winapi.CreateProcess event
+        # delivers the real command line (see _resolve_winapi_launch), so
         # never print it unchecked.
         cmdline = launch_args[1]
         usable = isinstance(cmdline, str) and cmdline.isprintable()

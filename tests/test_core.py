@@ -1669,8 +1669,15 @@ class TestOtherAddressFamilies:
 
     @staticmethod
     def _family(name, number):
-        """A stand-in for a socket of a family this platform may not have."""
-        family = getattr(socket, name, number)
+        """A stand-in for a socket of a family this platform may not have.
+
+        ``number`` is the family's number on Linux, for the platforms without
+        it.  Where that is the number of an IP family (macOS numbers AF_INET6
+        as Linux does AF_TIPC, 30), the stand-in takes another one.
+        """
+        family = getattr(socket, name, None)
+        if family is None:
+            family = number + 1000 if number in _core._IP_FAMILIES else number
         assert family not in _core._IP_FAMILIES
         return types.SimpleNamespace(family=family)
 

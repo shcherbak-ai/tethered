@@ -6835,8 +6835,8 @@ class TestLaunchesThatBypassPopen:
         [
             pytest.param((None, '"C:\\tools\\curl.exe" evil.test', None), "C:\\tools\\curl.exe"),
             pytest.param((None, "curl evil.test", None), "curl"),
-            # What CPython 3.11-3.15 actually deliver for the command line: a
-            # character or two of garbage.  It must not reach the log.
+            # What CPython delivered for the command line up to 3.14.10 and
+            # 3.15.2: a character or two of garbage.  It must not reach the log.
             pytest.param((None, "\x03", None), "<unknown>", id="garbage-command-line"),
             pytest.param((None, None, None), "<unknown>", id="nothing"),
         ],
@@ -6847,15 +6847,31 @@ class TestLaunchesThatBypassPopen:
             _handle_subprocess(cfg, "_winapi.CreateProcess", args)
         assert exc_info.value.description.startswith(f"_winapi.CreateProcess({described_as})")
 
-    @pytest.mark.skipif(sys.platform != "win32", reason="_winapi exists on Windows only")
-    def test_real_create_process_event_does_not_carry_the_command_line(self):
-        """Pins the CPython behaviour the handling above is written for.
+    # The CPython releases whose event carries the command line of the launch:
+    # 3.14 from 3.14.11, 3.15 from 3.15.3, and every later version.  The ones
+    # before them, 3.11 to 3.13 included, format that argument, a Python
+    # object, as a C wide string, and a character or two of garbage arrives.
+    _FIRST_WITH_THE_COMMAND_LINE = (3, 15, 3) if sys.version_info >= (3, 15) else (3, 14, 11)
+    _EVENT_CARRIES_THE_COMMAND_LINE = sys.version_info >= _FIRST_WITH_THE_COMMAND_LINE
 
-        If this starts failing, CPython delivers the real command line and
-        interpreter options become visible on this route.
-        """
+    @staticmethod
+    def _create_process(cmdline: str) -> None:
         import _winapi
 
+        handles = _winapi.CreateProcess(
+            sys.executable, cmdline, None, None, False, 0, None, None, None
+        )
+        _winapi.CloseHandle(handles[0])
+        _winapi.CloseHandle(handles[1])
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="_winapi exists on Windows only")
+    def test_which_cpython_delivers_the_command_line_of_a_real_create_process(self):
+        """Pins what the event carries, by release.
+
+        If this fails, a release has moved from one group to the other: change
+        the constant above, and the versions ``docs/security.md`` and the
+        inventory in ``docs/ARCHITECTURE.md`` name.
+        """
         seen: list[tuple] = []
 
         def record(event, args):
@@ -6864,13 +6880,24 @@ class TestLaunchesThatBypassPopen:
 
         sys.addaudithook(record)
         cmdline = f'"{sys.executable}" -c pass'
-        handles = _winapi.CreateProcess(
-            sys.executable, cmdline, None, None, False, 0, None, None, None
-        )
-        _winapi.CloseHandle(handles[0])
-        _winapi.CloseHandle(handles[1])
+        self._create_process(cmdline)
         assert seen[0][0] == sys.executable
-        assert seen[0][1] != cmdline
+        assert (seen[0][1] == cmdline) is self._EVENT_CARRIES_THE_COMMAND_LINE
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="_winapi exists on Windows only")
+    def test_a_real_create_process_with_the_no_site_option(self):
+        """``-S`` is seen on this route where the event carries the command line.
+
+        Elsewhere the launch is judged by its executable, and goes ahead.
+        """
+        tethered.activate(allow=[], external_subprocess_policy="block")
+        cmdline = f'"{sys.executable}" -S -c pass'
+        if not self._EVENT_CARRIES_THE_COMMAND_LINE:
+            self._create_process(cmdline)
+            return
+        with pytest.raises(tethered.SubprocessBlocked, match=r"-S skips site\.py"):
+            self._create_process(cmdline)
+        self._create_process(f'"{sys.executable}" -c pass')
 
     @pytest.mark.parametrize("application_name", [sys.executable, None])
     def test_direct_create_process_of_python_is_a_python_launch(
