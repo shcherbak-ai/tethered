@@ -11,6 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/), and this
 - A policy with `log_only=True` and `external_subprocess_policy="block"` no longer refuses external launches. It logs `tethered: would block external subprocess launch: ...` and the launch goes ahead; up to 1.1.1 it raised `SubprocessBlocked`, the one thing a log-only policy refused. This is less strict than before. What a locked policy refuses to protect the lock itself is refused as before, log-only or not. What to do: drop `log_only` where the refusal was wanted.
 - A host name rule that can match nothing, because it contains `/`, `@` or whitespace (`"api.example.com/v1"`, `"user@api.example.com"`, `"10.0.0.0/33"`), logs a warning, once per rule per process, that says so and how to write it. It is still accepted and still allows nothing.
 - The security model now says that connections to Unix-domain sockets are not checked, `/var/run/docker.sock` included, whatever `allow_localhost` and `locked` are set to, and what holds for sockets of other families such as `AF_PACKET` and `AF_VSOCK`. Nothing in tethered changed there.
+- The compatibility page and the cookbook are measured with Twisted 26.10.0, which hands a refused connection to its caller as `EgressBlocked` at once. Up to Twisted 26.4 the caller got Twisted's own `TimeoutError`, when the connection timeout was over. A refused lookup comes back as before: as that `TimeoutError`, or not at all. Nothing in tethered changed there.
 
 ### Fixed
 

@@ -314,10 +314,10 @@ The sign of the problem is an allowed host refused by its address (`Blocked by t
 
 daphne is one process and runs on a standard asyncio event loop: an ASGI application under it is enforced with `activate()` at import.
 
-Code that uses Twisted's own client API is enforced too, but a refusal does not come back as `EgressBlocked`. Twisted expects `OSError` from a connection attempt and `socket.gaierror` from a lookup, and tethered's refusal is neither:
+Code that uses Twisted's own client API is enforced too, but a refusal does not always come back as `EgressBlocked`. Twisted's resolver expects `socket.gaierror` from a lookup, and tethered's refusal is not one:
 
-- a refused connection (`reactor.connectTCP`, `TCP4ClientEndpoint`) reaches the caller as Twisted's `TimeoutError`, when the connection timeout is over (30 seconds unless you pass one);
-- a refused lookup is never reported: the `Deferred` of `HostnameEndpoint.connect`, `twisted.web.client.Agent.request` and `reactor.resolve` never fires. Put a timeout of your own around such calls;
+- a refused connection (`reactor.connectTCP`, `TCP4ClientEndpoint`) fails the caller's `Deferred` with `EgressBlocked`, from Twisted 26.10. Up to Twisted 26.4 it reaches the caller as Twisted's `TimeoutError`, when the connection timeout is over (30 seconds unless you pass one);
+- a refused lookup is not reported as a refusal: `reactor.connectTCP` to such a name ends in Twisted's `TimeoutError`, when the connection timeout is over, and the `Deferred` of `HostnameEndpoint.connect`, `twisted.web.client.Agent.request` and `reactor.resolve` never fires. Put a timeout of your own around such calls;
 - `reactor.spawnProcess` with its default, empty environment cannot be given the policy: under a plain policy a Python child started that way runs without it (a warning is logged), and under a lock or `"block"` the launch is refused. Pass `env=None`, which makes the child inherit the environment, and with it the policy.
 
 tethered's warning is in the log in every case, so the log says what the caller is not told.

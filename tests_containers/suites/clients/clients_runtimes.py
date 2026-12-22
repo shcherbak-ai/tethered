@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 #: Long enough for a lookup and a connection on a busy machine.
 TIMEOUT = 5.0
 REQUEST = b"GET / HTTP/1.0\r\nHost: probe\r\n\r\n"
-#: Twisted's connection timeout.  A refusal by tethered ends a Twisted
+#: Twisted's connection timeout.  A lookup that tethered refuses ends a Twisted
 #: connection attempt only through this timeout, so it is waited out.
 REFUSAL_TIMEOUT = 1.0
 #: How long the reactor is given before the attempt counts as one that never ends.

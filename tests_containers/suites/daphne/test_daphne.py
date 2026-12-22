@@ -15,16 +15,20 @@ comes back, because it is raised inside the reactor and not in the caller:
 
 * a datagram (``transport.write(data, addr)``) and ``reactor.spawnProcess``
   raise it to the caller;
-* a refused connection attempt is reported to the caller as Twisted's own
-  ``TimeoutError``, when the attempt's timeout is over (30 seconds unless the
-  caller says otherwise);
-* a refused lookup is never reported at all: ``HostnameEndpoint.connect``,
+* a refused connection attempt fails the caller's ``Deferred`` with the
+  refusal itself, from Twisted 26.10 (up to 26.4 the caller got Twisted's own
+  ``TimeoutError``, when the attempt's timeout was over);
+* a refused lookup is not reported as what it is, because Twisted's resolver
+  expects ``socket.gaierror`` and nothing else: ``reactor.connectTCP`` ends in
+  Twisted's ``TimeoutError`` when the attempt's timeout is over (30 seconds
+  unless the caller says otherwise), and ``HostnameEndpoint.connect``,
   ``Agent.request`` and ``reactor.resolve`` return a ``Deferred`` that never
-  fires, because Twisted's resolver expects ``socket.gaierror`` and nothing
-  else.
+  fires.
 
-tethered's own warning is in the log in every case; Twisted's traceback of
-the refusal is only there with ``daphne -v 2``.
+tethered's own warning is in the log in every case.  Twisted logs nothing
+about a refused connection, and its traceback of a refused lookup is only
+there with ``daphne -v 2``, once the ``Deferred`` nobody waited for is
+collected.
 
 The applications allow ``allowed.test:9001``.  Each test asserts what the
 application reported and what arrived in the world.
@@ -286,19 +290,17 @@ class TestTwistedApi:
 
     @pytest.mark.parametrize("op", TWISTED_OPS)
     @pytest.mark.parametrize(("host", "port"), REFUSED_AT_CONNECT)
-    def test_a_refused_connection_is_not_made_and_comes_back_as_a_timeout(
+    def test_a_refused_connection_is_not_made_and_is_raised_to_the_caller(
         self, twisted: Server, op: str, host: str, port: int
     ) -> None:
-        """Limit: Twisted reports a refused connection attempt as its own ``TimeoutError``.
+        """From Twisted 26.10 the caller's ``Deferred`` fails with the refusal itself.
 
-        The refusal is raised in the reactor's call, which the caller's
-        ``Deferred`` knows nothing of; the attempt then runs into its timeout.
+        Up to Twisted 26.4 the refusal was raised in the reactor's call, which
+        the caller's ``Deferred`` knew nothing of: the attempt ran into its
+        timeout and the caller got Twisted's own ``TimeoutError``.
         """
         report = twisted.probe(op, host, port)
-        assert report["outcome"] == "error", report
-        assert report["exception"] == TWISTED_TIMEOUT, report
-        # (No bound on how long it took: Twisted starts its clock before the handler
-        # starts the one in the report, by as much as the machine is busy.)
+        assert_refused(report)
         assert arrivals() == {}
         address = FORBIDDEN_ADDR if host == FORBIDDEN_ADDR else ALLOWED_ADDR
         twisted.wait_log(rf"tethered: blocked connect to .*{address}")
@@ -399,22 +401,32 @@ class TestTwistedSpawnProcessWithItsDefaultEnvironment:
 class TestWhereTheRefusalIsLogged:
     def test_at_the_default_verbosity_only_tethered_says_what_happened(self) -> None:
         server = start_server(daphne("probe_twisted:app"), env=twisted_env("locked"))
-        report = server.probe("connect_tcp", FORBIDDEN_ADDR, OTHER_PORT)
+        assert_refused(server.probe("connect_tcp", FORBIDDEN_ADDR, OTHER_PORT))
+        report = server.probe("connect_tcp", FORBIDDEN_NAME, OTHER_PORT)
         assert report["exception"] == TWISTED_TIMEOUT, report
         server.wait_log(f"tethered: blocked connect to {FORBIDDEN_ADDR}:{OTHER_PORT}")
+        server.wait_log(f"tethered: blocked getaddrinfo for {FORBIDDEN_NAME}")
         server.stop()
         assert "EgressBlocked" not in server.log, server.log
 
-    def test_with_verbosity_2_twisted_logs_the_refusal_with_its_traceback(self) -> None:
+    def test_with_verbosity_2_twisted_logs_a_refused_lookup_with_its_traceback(self) -> None:
+        """Twisted logs it when the ``Deferred`` nobody waited for is collected.
+
+        Here that is when the server stops; while it ran, 15 seconds brought
+        nothing.  A refused connection was the caller's to report, and Twisted
+        logs nothing about it.
+        """
         command = daphne("probe_twisted:app", "-v", "2")
         server = start_server(command, env=twisted_env("locked"))
-        report = server.probe("connect_tcp", FORBIDDEN_ADDR, OTHER_PORT)
+        assert_refused(server.probe("connect_tcp", FORBIDDEN_ADDR, OTHER_PORT))
+        report = server.probe("connect_tcp", FORBIDDEN_NAME, OTHER_PORT)
         assert report["exception"] == TWISTED_TIMEOUT, report
         assert arrivals() == {}
-        server.wait_log("while handling timed call")
-        server.wait_log(
-            f"EgressBlocked: Blocked by tethered: {FORBIDDEN_ADDR}:{OTHER_PORT} is not in the"
-        )
+        server.stop()
+        assert "Unhandled error in Deferred" in server.log, server.log
+        refusal = "EgressBlocked: Blocked by tethered: {} is not in the"
+        assert refusal.format(FORBIDDEN_NAME) in server.log, server.log
+        assert refusal.format(f"{FORBIDDEN_ADDR}:{OTHER_PORT}") not in server.log, server.log
 
 
 # ── A launcher that locks the policy and then imports daphne ──────────

@@ -51,7 +51,7 @@ No setting of tethered changes this, and no later version of tethered can, for a
 | uvloop | Refused at start-up | With a policy active that is not `log_only`, `import uvloop` raises `ImportError`; with uvloop already loaded, `activate()` raises `RuntimeError`. A server that takes uvloop only when it can be imported runs on the standard loop instead. Four cases still end on uvloop, see below. | `uvicorn`, `uvicorn_legacy`, `gunicorn_uvicorn`, `fastapi`, `hypercorn`, `granian`, `sanic`, `aiohttp`, `modwsgi` (uvloop 0.23.0) |
 | rloop | Enforced, with one gap | Connections, lookups and launches go through Python's `socket` and `subprocess` modules. `transport.sendto(data, addr)` on an unconnected datagram endpoint is sent below Python and is not seen. | `granian` (rloop 0.5.0) |
 | trio | Enforced | trio uses Python's `socket` and `subprocess` modules. `trio.open_tcp_stream` delivers a refused connection inside an `ExceptionGroup`; a refused lookup arrives bare. | `hypercorn`, `clients` (trio 0.34.0) |
-| Twisted | Enforced | Nothing forbidden gets out. A refusal does not reach the caller as `EgressBlocked`: see [daphne and Twisted](#daphne-and-twisted). | `daphne`, `clients` (Twisted 26.4.0) |
+| Twisted | Enforced | Nothing forbidden gets out. A refused lookup does not reach the caller as `EgressBlocked`, and before Twisted 26.10 a refused connection did not either: see [daphne and Twisted](#daphne-and-twisted). | `daphne`, `clients` (Twisted 26.10.0) |
 | tornado's IOLoop | Enforced | It is asyncio's selector loop. | `tornado`, `gunicorn_tornado` (tornado 6.5.10) |
 | gevent, its default resolver (a thread pool) or `GEVENT_RESOLVER=block` | Enforced | One hazard with the thread-pool resolver: a refused lookup now and then never returns. See [gunicorn](#gunicorn). | `gunicorn_gevent`, `clients`, `celery` (gevent 26.9.0) |
 | gevent with `GEVENT_RESOLVER=ares` | Allowed host refused | c-ares resolves in C. | `gunicorn_gevent`, `clients` |
@@ -184,7 +184,7 @@ Measured with aiohttp 3.14.4, aiodns 4.0.4, pycares 5.1.0, gunicorn 26.2.0.
 
 ### daphne and Twisted
 
-Measured with daphne 4.2.3 and Twisted 26.4.0. daphne is one process and runs Twisted's reactor on a standard asyncio event loop.
+Measured with daphne 4.2.3 and Twisted 26.10.0. daphne is one process and runs Twisted's reactor on a standard asyncio event loop.
 
 | Arrangement | Result | Pinned by |
 |---|---|---|
@@ -192,12 +192,12 @@ Measured with daphne 4.2.3 and Twisted 26.4.0. daphne is one process and runs Tw
 | Twisted's own client API in a handler: connections, lookups, datagrams, `reactor.spawnProcess` | Enforced: nothing forbidden gets out. How the refusal comes back differs, see below. | `daphne`, `clients` |
 | A launcher that locks the policy and then runs daphne | Enforced. | `daphne` |
 
-A refusal is raised inside the reactor, and Twisted expects `OSError` and `socket.gaierror` there, not a `RuntimeError`:
+A refusal is raised inside the reactor, and Twisted's resolver expects `socket.gaierror` there, not a `RuntimeError`:
 
-- A refused connection attempt (`reactor.connectTCP`, `TCP4ClientEndpoint`) reaches the caller as Twisted's own `TimeoutError`, when the attempt's timeout is over: 30 seconds unless the caller says otherwise.
-- A refused lookup is never reported: the `Deferred` of `HostnameEndpoint.connect`, `twisted.web.client.Agent.request` and `reactor.resolve` never fires.
+- A refused connection attempt (`reactor.connectTCP`, `TCP4ClientEndpoint`, `HostnameEndpoint`, `twisted.web.client.Agent`) fails the caller's `Deferred` with `EgressBlocked`, from Twisted 26.10. Up to Twisted 26.4 it reached the caller as Twisted's own `TimeoutError`, when the attempt's timeout was over: 30 seconds unless the caller says otherwise.
+- A refused lookup is not reported as a refusal. `reactor.connectTCP` to a name that is refused ends in Twisted's own `TimeoutError`, when the attempt's timeout is over, and the `Deferred` of `HostnameEndpoint.connect`, `twisted.web.client.Agent.request` and `reactor.resolve` never fires.
 - A refused datagram (`transport.write(data, addr)`) and a refused `reactor.spawnProcess` raise to the caller.
-- tethered's own warning is in the log in every case. Twisted's traceback of the refusal is only there with `daphne -v 2`.
+- tethered's own warning is in the log in every case. Twisted logs nothing about a refused connection. Its traceback of a refused lookup is only there with `daphne -v 2`, and only once the `Deferred` that nobody waited for is collected: in the suite, when the server stopped.
 - `reactor.spawnProcess` with its default, empty environment is an `os.posix_spawn` whose environment lacks the policy variable: under a plain policy a Python child is launched with a warning and runs without the policy; under a lock or `"block"` it is refused.
 
 ### tornado
@@ -494,8 +494,8 @@ The column "A refused name reaches the caller as" says what the code that called
 | gevent, `monkey.patch_all()`, `GEVENT_RESOLVER=ares` | **Allowed host refused** | c-ares resolves in C; the green socket calls `socket.connect` | `EgressBlocked` | gevent 26.9.0 |
 | eventlet, `monkey_patch()`, `urllib.request` (greendns, its default) | **Allowed host refused** | greendns (dnspython): `socket.sendto` to the name server, no `socket.getaddrinfo` for the name; the green socket calls `socket.connect` | `EgressBlocked` | eventlet 0.41.2, dnspython 2.9.0 |
 | eventlet, `monkey_patch()`, `EVENTLET_NO_GREENDNS=yes` | Enforced | `socket.getaddrinfo` itself; the green socket calls `socket.connect` | `EgressBlocked` | eventlet 0.41.2 |
-| Twisted, `reactor.connectTCP` (`TCP4ClientEndpoint`) | Enforced | `socket.getaddrinfo` in the reactor's thread pool, `socket.connect_ex` on its sockets | Twisted's `TimeoutError`, after the connection timeout | Twisted 26.4.0 |
-| Twisted, `twisted.web.client.Agent` (`HostnameEndpoint`) | Enforced | `socket.getaddrinfo` in the reactor's thread pool, `socket.connect_ex` on its sockets | nothing: the request never completes | Twisted 26.4.0 |
+| Twisted, `reactor.connectTCP` (`TCP4ClientEndpoint`) | Enforced | `socket.getaddrinfo` in the reactor's thread pool, `socket.connect_ex` on its sockets | Twisted's `TimeoutError`, after the connection timeout | Twisted 26.10.0 |
+| Twisted, `twisted.web.client.Agent` (`HostnameEndpoint`) | Enforced | `socket.getaddrinfo` in the reactor's thread pool, `socket.connect_ex` on its sockets | nothing: the request never completes | Twisted 26.10.0 |
 
 ### Notes on the table
 

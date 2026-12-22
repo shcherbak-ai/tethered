@@ -59,7 +59,7 @@ trio==0.34.0
 anyio==4.15.1
 gevent==26.9.0
 eventlet==0.41.2
-Twisted==26.4.0
+Twisted==26.10.0
 
 # ── What the above depend on ──────────────────────────────────────────
 aiohappyeyeballs==2.7.1

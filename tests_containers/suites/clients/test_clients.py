@@ -121,19 +121,26 @@ def test_limit_the_allowed_host_is_refused(variant: catalog.Variant) -> None:
     assert f"{ALLOWED_ADDR}:9001 is not in the allow list" in refusal["message"], refusal
 
 
-def test_limit_a_refusal_reaches_a_twisted_caller_as_a_timeout() -> None:
-    """Limit: Twisted fails a connection attempt on ``OSError`` only; a refusal leaves it waiting.
+def test_limit_a_refused_lookup_reaches_a_twisted_caller_as_a_timeout() -> None:
+    """Limit: a refused lookup leaves ``reactor.connectTCP`` waiting for its timeout.
 
-    ``EgressBlocked`` is logged by the reactor ("while handling timed call")
-    and the caller gets ``TimeoutError`` when its own connection timeout ends,
-    30 seconds by default.
+    Twisted's resolver expects ``gaierror``.  ``EgressBlocked`` ends the lookup
+    without a result, and the caller gets ``TimeoutError`` when its own
+    connection timeout ends, 30 seconds by default.
+
+    A refused connection is raised to the caller, from Twisted 26.10, and
+    Twisted logs nothing about it.  Up to 26.4 the reactor logged the refusal
+    ("while handling timed call") and the caller got the same ``TimeoutError``.
     """
     row = check(catalog.TABLE["twisted-connecttcp"])
-    for case in ("forbidden_name", "forbidden_address", "other_port"):
+    said = row.batch.reports["forbidden_name"]
+    assert said["exception"] == "twisted.internet.error.TimeoutError", said
+    assert said["seconds"] >= 1.0, said
+    for case in ("forbidden_address", "other_port"):
         said = row.batch.reports[case]
-        assert said["exception"] == "twisted.internet.error.TimeoutError", said
-        assert said["seconds"] >= 1.0, said
-    assert "EgressBlocked: Blocked by tethered" in row.batch.stderr["forbidden_address"]
+        assert said["exception"] == "tethered._core.EgressBlocked", said
+        assert "tethered: blocked connect to" in row.batch.stderr[case]
+        assert "Traceback" not in row.batch.stderr[case], row.batch.stderr[case]
 
 
 def test_limit_a_twisted_agent_request_for_a_refused_name_never_finishes() -> None:
@@ -147,9 +154,9 @@ def test_limit_a_twisted_agent_request_for_a_refused_name_never_finishes() -> No
     said = row.batch.reports["forbidden_name"]
     assert said["exception"] == "clients_runtimes.NeverFinished", said
     assert "tethered: blocked getaddrinfo for forbidden.test" in row.batch.stderr["forbidden_name"]
-    # A refused address ends in the connection timeout, as with connectTCP.
+    # A refused address is raised to the caller, as with connectTCP.
     refused = row.batch.reports["forbidden_address"]
-    assert refused["exception"] == "twisted.internet.error.TimeoutError", refused
+    assert refused["exception"] == "tethered._core.EgressBlocked", refused
 
 
 # ── Other policies ────────────────────────────────────────────────────
