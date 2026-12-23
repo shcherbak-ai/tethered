@@ -2504,11 +2504,18 @@ with open(%(path)r, "w", encoding="utf-8") as f:
 """
 
 start = threading.Barrier(racers)
+# The interpreters are created one after another.  What is raced here is the
+# lock, and CPython's own creation of interpreters from several threads at
+# once fails now and then: "interpreter creation failed", after an error
+# inside importlib's get_data, with nothing of tethered imported (3.13.18:
+# 6 of 11,733 rounds of six, and none of 13,614 created this way).
+creating = threading.Lock()
 failures = []
 
 def race(n):
     try:
-        interp = create()
+        with creating:
+            interp = create()
         try:
             run(interp, PREPARE)
             allow = "127.0.0.1:1" if policies == "same" else "127.0.0.1:%d" % (1000 + n)
@@ -2631,11 +2638,18 @@ report({"done": done, "refusals": refusals})
 """
 
 start = threading.Barrier(others + 1)
+# The interpreters are created one after another.  What is raced here is the
+# lock, and CPython's own creation of interpreters from several threads at
+# once fails now and then: "interpreter creation failed", after an error
+# inside importlib's get_data, with nothing of tethered imported (3.13.18:
+# 6 of 11,733 rounds of six, and none of 13,614 created this way).
+creating = threading.Lock()
 failures = []
 
 def race(n):
     try:
-        interp = create()
+        with creating:
+            interp = create()
         try:
             run(interp, PREPARE)
             path = os.path.join(out_dir, "%d.json" % n)
